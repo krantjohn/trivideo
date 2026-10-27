@@ -5,6 +5,7 @@ import { TopNav } from './components/TopNav';
 import { SettingsModal } from './components/SettingsModal';
 import { OnboardingModal } from './components/OnboardingModal';
 import { SplitView } from './components/SplitView';
+import { DownloadModal, DownloadProgressBar } from './components/DownloadModal';
 import { triVideoService } from './services/api';
 import {
   PlatformId,
@@ -19,6 +20,11 @@ import {
   ContentBounds,
   ThemeId,
   UpdateInfo,
+  SniffedMediaInfo,
+  BinaryToolStatus,
+  MediaDownloadTask,
+  MediaDownloadType,
+  MediaEngineType,
 } from '../types';
 import { resolveWallpaperUrl } from './assets/CatAssets';
 
@@ -57,6 +63,13 @@ export const App: React.FC = () => {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isWizardOpen, setIsWizardOpen] = useState(false);
+  const [isDownloadModalOpen, setIsDownloadModalOpen] = useState(false);
+  const [selectedDownloadPane, setSelectedDownloadPane] = useState<string>('pane-1');
+  const [sniffedMedia, setSniffedMedia] = useState<SniffedMediaInfo | null>(null);
+  const [isSniffingMedia, setIsSniffingMedia] = useState(false);
+  const [binaryStatus, setBinaryStatus] = useState<BinaryToolStatus | null>(null);
+  const [isInstallingBinaries, setIsInstallingBinaries] = useState(false);
+  const [downloadTask, setDownloadTask] = useState<MediaDownloadTask | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [autoUpdateInfo, setAutoUpdateInfo] = useState<UpdateInfo | null>(null);
   const [isUpdatePromptOpen, setIsUpdatePromptOpen] = useState(false);
@@ -160,12 +173,17 @@ export const App: React.FC = () => {
       setLayoutMode(cfg.mode);
     });
 
+    const unsubDownload = triVideoService.onMediaDownloadProgress((task) => {
+      setDownloadTask(task);
+    });
+
     return () => {
       unsubTheme();
       unsubNav();
       unsubMax();
       unsubFs();
       unsubSplit();
+      unsubDownload();
     };
   }, []);
 
@@ -184,10 +202,10 @@ export const App: React.FC = () => {
     return () => clearInterval(interval);
   }, []);
 
-  // Manage WebContentsView visibility when settings modal or wizard toggles
+  // Manage WebContentsView visibility when settings modal, wizard, or download panel toggles
   useEffect(() => {
-    triVideoService.setPlatformViewVisible(!isSettingsOpen && !isWizardOpen);
-  }, [isSettingsOpen, isWizardOpen]);
+    triVideoService.setPlatformViewVisible(!isSettingsOpen && !isWizardOpen && !isDownloadModalOpen);
+  }, [isSettingsOpen, isWizardOpen, isDownloadModalOpen]);
 
   // Handle Escape key at app level when in fullscreen
   useEffect(() => {
@@ -483,6 +501,88 @@ export const App: React.FC = () => {
     }
   };
 
+  // Single-item Media Sniffing & Watermark-Free Download Handlers
+  const handleSniffMedia = async (paneId?: string) => {
+    setIsSniffingMedia(true);
+    try {
+      const [info, bin] = await Promise.all([
+        triVideoService.sniffCurrentMedia(paneId),
+        triVideoService.getBinaryStatus(),
+      ]);
+      setSniffedMedia(info);
+      setBinaryStatus(bin);
+      if (info?.paneId) {
+        setSelectedDownloadPane(info.paneId);
+      }
+    } catch (err) {
+      console.error('Sniff error:', err);
+      showToast('嗅探当前窗口媒体失败，请重试');
+    } finally {
+      setIsSniffingMedia(false);
+    }
+  };
+
+  const handleOpenDownloadModal = async () => {
+    const resolvedPane =
+      layoutMode === 'single'
+        ? 'pane-1'
+        : splitConfig.focusedPaneId ||
+          (splitConfig.focusedPane === 'right' ? 'pane-2' : 'pane-1');
+    setSelectedDownloadPane(resolvedPane);
+    // Sniff while WebContentsView is still mounted so DOM rect checks are accurate
+    await handleSniffMedia(resolvedPane);
+    setIsDownloadModalOpen(true);
+  };
+
+  const handleSelectDownloadPane = async (paneId: string) => {
+    setSelectedDownloadPane(paneId);
+    await handleSetFocusPane(paneId as PaneId);
+    await handleSniffMedia(paneId);
+  };
+
+  const handleInstallBinaries = async () => {
+    setIsInstallingBinaries(true);
+    try {
+      const res = await triVideoService.installBinaries();
+      setBinaryStatus(res.status);
+      showToast(res.message);
+    } catch {
+      showToast('配置本地 bin/ 组件遇到问题');
+    } finally {
+      setIsInstallingBinaries(false);
+    }
+  };
+
+  const handleStartMediaDownload = async (
+    type: MediaDownloadType,
+    preferredEngine?: MediaEngineType
+  ) => {
+    try {
+      const finalTask = await triVideoService.startMediaDownload({
+        paneId: selectedDownloadPane,
+        platform: sniffedMedia?.platform,
+        type,
+        preferredEngine,
+        sniffedInfo: sniffedMedia || undefined,
+      });
+      setDownloadTask(finalTask);
+      if (finalTask.status === 'completed') {
+        showToast(finalTask.statusText);
+      } else if (finalTask.status === 'error') {
+        showToast(finalTask.statusText);
+      }
+    } catch (err: any) {
+      showToast(err?.message || '触发下载失败');
+    }
+  };
+
+  const handleOpenDownloadFolder = async (targetPath?: string) => {
+    await triVideoService.openDownloadFolder(targetPath);
+  };
+
+  const isTaskRunning =
+    downloadTask?.status === 'downloading' || downloadTask?.status === 'merging';
+
   const currentPlatformConfig = platforms.find((p) => p.id === activePlatform) || platforms[0];
   const activeBgUrl = resolveWallpaperUrl(settings.customBgImage);
 
@@ -552,6 +652,8 @@ export const App: React.FC = () => {
           layoutMode={layoutMode}
           onToggleLayoutMode={handleToggleLayoutMode}
           theme={theme}
+          onOpenDownloadModal={handleOpenDownloadModal}
+          isDownloading={isTaskRunning}
         />
 
         {/* Toast Notification */}
@@ -603,7 +705,37 @@ export const App: React.FC = () => {
             />
           )}
         </div>
+
+        {/* Non-blocking Bottom Download Progress Bar (never covered by WebContentsView!) */}
+        {downloadTask && !isDownloadModalOpen && (
+          <DownloadProgressBar
+            task={downloadTask}
+            onOpenFolder={() => handleOpenDownloadFolder(downloadTask.outputPath)}
+            onDismiss={() => setDownloadTask(null)}
+            compact
+          />
+        )}
       </div>
+
+      {/* Single-Item Media Sniff & Download Options Modal */}
+      <DownloadModal
+        isOpen={isDownloadModalOpen}
+        onClose={() => setIsDownloadModalOpen(false)}
+        layoutMode={layoutMode}
+        splitConfig={splitConfig}
+        platforms={visiblePlatforms}
+        selectedPaneId={selectedDownloadPane}
+        onSelectPane={handleSelectDownloadPane}
+        sniffedInfo={sniffedMedia}
+        isSniffing={isSniffingMedia}
+        onRefreshSniff={handleSniffMedia}
+        binaryStatus={binaryStatus}
+        onInstallBinaries={handleInstallBinaries}
+        isInstallingBinaries={isInstallingBinaries}
+        activeTask={downloadTask}
+        onStartDownload={handleStartMediaDownload}
+        onOpenFolder={handleOpenDownloadFolder}
+      />
 
       {/* Settings Modal */}
       <SettingsModal
@@ -820,3 +952,4 @@ export const App: React.FC = () => {
     </div>
   );
 };
+

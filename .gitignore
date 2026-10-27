@@ -18,3 +18,15 @@ pnpm-debug.log*
 Thumbs.db
 .vscode/
 .idea/
+
+# ============================================================================
+# ⚠️ [PRIVATE-DEV BRANCH ISOLATION NOTICE]
+# 当前 `private-dev` 分支仅用于纯本地开发与自用打包，严禁推送 (push) 到远程 GitHub 仓库！
+# Local-only media downloads, third-party CLI binaries (yt-dlp / ffmpeg),
+# and private configuration files are strictly excluded from version control.
+# ============================================================================
+bin/
+downloads/
+MediaDownloads/
+*.private.json
+

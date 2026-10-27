@@ -217,6 +217,74 @@ export interface ElectronAPI {
   exitFullscreen: () => Promise<void>;
   isFullscreen: () => Promise<boolean>;
   onFullscreenChange: (callback: (isFs: boolean) => void) => () => void;
+
+  // Single-Item Manual Media Sniffing & Watermark-Free Download (Private-Dev Local Only)
+  sniffCurrentMedia: (paneId?: string) => Promise<SniffedMediaInfo>;
+  startMediaDownload: (request: MediaDownloadRequest) => Promise<MediaDownloadTask>;
+  getBinaryStatus: () => Promise<BinaryToolStatus>;
+  installBinaries: () => Promise<{ success: boolean; message: string; status: BinaryToolStatus }>;
+  openDownloadFolder: (targetPath?: string) => Promise<void>;
+  onMediaDownloadProgress: (callback: (task: MediaDownloadTask) => void) => () => void;
+}
+
+export type MediaDownloadType = 'video' | 'audio' | 'images';
+
+export type MediaEngineType = 'engine-a' | 'engine-b';
+
+export interface SniffedMediaInfo {
+  platform: PlatformId;
+  paneId: string;
+  paneLabel: string;
+  pageUrl: string;
+  title: string;
+  author?: string;
+  coverUrl?: string;
+  duration?: string;
+  hasVideo: boolean;
+  hasAudio: boolean;
+  hasImages: boolean;
+  isImagePost: boolean;
+  videoUrl?: string;
+  audioUrl?: string;
+  imageUrls: string[];
+  qualityLabel?: string;
+  engineRecommended: MediaEngineType;
+  sniffTimestamp: number;
+}
+
+export interface BinaryToolStatus {
+  ytdlpAvailable: boolean;
+  ytdlpPath: string | null;
+  ffmpegAvailable: boolean;
+  ffmpegPath: string | null;
+  binDir: string;
+  downloadDir: string;
+}
+
+export interface MediaDownloadTask {
+  taskId: string;
+  platform: PlatformId;
+  title: string;
+  type: MediaDownloadType;
+  engine: MediaEngineType;
+  status: 'pending' | 'downloading' | 'merging' | 'completed' | 'error';
+  percent: number;
+  transferredBytes: number;
+  totalBytes: number;
+  statusText: string;
+  outputPath?: string;
+  outputDir: string;
+  savedFiles?: string[];
+  error?: string;
+  createdAt: number;
+}
+
+export interface MediaDownloadRequest {
+  platform?: PlatformId;
+  paneId?: string;
+  type: MediaDownloadType;
+  preferredEngine?: MediaEngineType;
+  sniffedInfo?: SniffedMediaInfo;
 }
 
 export interface UpdateInfo {
@@ -235,3 +303,4 @@ declare global {
     triVideoAPI: ElectronAPI;
   }
 }
+

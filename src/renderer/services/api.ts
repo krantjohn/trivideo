@@ -16,6 +16,10 @@ import {
   SplitBounds,
   UpdateInfo,
   ThemeId,
+  SniffedMediaInfo,
+  BinaryToolStatus,
+  MediaDownloadTask,
+  MediaDownloadRequest,
 } from '../../types';
 
 const isElectron = typeof window !== 'undefined' && Boolean(window.triVideoAPI);
@@ -463,4 +467,87 @@ export const triVideoService: ElectronAPI = {
     if (isElectron) return window.triVideoAPI.onFullscreenChange(callback);
     return () => {};
   },
+
+  // Single-Item Manual Media Sniffing & Watermark-Free Download
+  sniffCurrentMedia: async (paneId?: string): Promise<SniffedMediaInfo> => {
+    if (isElectron && window.triVideoAPI.sniffCurrentMedia) {
+      return window.triVideoAPI.sniffCurrentMedia(paneId);
+    }
+    return {
+      platform: 'bilibili',
+      paneId: paneId || 'pane-1',
+      paneLabel: '单屏 · 哔哩哔哩',
+      pageUrl: 'https://www.bilibili.com/',
+      title: '示例媒体作品 - 哔哩哔哩',
+      hasVideo: true,
+      hasAudio: true,
+      hasImages: false,
+      isImagePost: false,
+      imageUrls: [],
+      qualityLabel: '已捕获无水印流 (引擎 A)',
+      engineRecommended: 'engine-a',
+      sniffTimestamp: Date.now(),
+    };
+  },
+  startMediaDownload: async (request: MediaDownloadRequest): Promise<MediaDownloadTask> => {
+    if (isElectron && window.triVideoAPI.startMediaDownload) {
+      return window.triVideoAPI.startMediaDownload(request);
+    }
+    return {
+      taskId: `mock-dl-${Date.now()}`,
+      platform: request.platform || 'bilibili',
+      title: request.sniffedInfo?.title || '示例媒体作品',
+      type: request.type,
+      engine: request.preferredEngine || 'engine-a',
+      status: 'completed',
+      percent: 100,
+      transferredBytes: 1024 * 1024,
+      totalBytes: 1024 * 1024,
+      statusText: '本地解析下载完成',
+      outputDir: './downloads',
+      createdAt: Date.now(),
+    };
+  },
+  getBinaryStatus: async (): Promise<BinaryToolStatus> => {
+    if (isElectron && window.triVideoAPI.getBinaryStatus) {
+      return window.triVideoAPI.getBinaryStatus();
+    }
+    return {
+      ytdlpAvailable: false,
+      ytdlpPath: null,
+      ffmpegAvailable: false,
+      ffmpegPath: null,
+      binDir: './bin',
+      downloadDir: './downloads',
+    };
+  },
+  installBinaries: async (): Promise<{ success: boolean; message: string; status: BinaryToolStatus }> => {
+    if (isElectron && window.triVideoAPI.installBinaries) {
+      return window.triVideoAPI.installBinaries();
+    }
+    return {
+      success: true,
+      message: '组件配置完成',
+      status: {
+        ytdlpAvailable: true,
+        ytdlpPath: './bin/yt-dlp.exe',
+        ffmpegAvailable: false,
+        ffmpegPath: null,
+        binDir: './bin',
+        downloadDir: './downloads',
+      },
+    };
+  },
+  openDownloadFolder: async (targetPath?: string): Promise<void> => {
+    if (isElectron && window.triVideoAPI.openDownloadFolder) {
+      return window.triVideoAPI.openDownloadFolder(targetPath);
+    }
+  },
+  onMediaDownloadProgress: (callback: (task: MediaDownloadTask) => void) => {
+    if (isElectron && window.triVideoAPI.onMediaDownloadProgress) {
+      return window.triVideoAPI.onMediaDownloadProgress(callback);
+    }
+    return () => {};
+  },
 };
+

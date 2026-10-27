@@ -4,24 +4,17 @@ import { SessionManager } from './session-manager';
 import { StorageManager } from './storage';
 import { PLATFORM_CONFIGS } from './platform-config';
 import { AppUpdater } from './updater';
+import { MediaDownloader } from './media-downloader';
 import {
-
   PlatformId,
-
   ViewMode,
-
   ContentBounds,
-
   AppSettings,
-
   BookmarkItem,
-
   LayoutMode,
-
   PaneId,
-
   SplitBounds,
-
+  MediaDownloadRequest,
 } from '../types';
 
 export function registerIpcHandlers(
@@ -205,6 +198,29 @@ export function registerIpcHandlers(
 
   ipcMain.handle('updater:getVersion', async () => {
     return appUpdater.getCurrentVersion();
+  });
+
+  // Single-Item Manual Media Sniffing & Watermark-Free Download (Local Private-Dev Only)
+  const mediaDownloader = new MediaDownloader(mainWindow, platformManager, sessionManager);
+
+  ipcMain.handle('media:sniff', async (_, paneId?: string) => {
+    return mediaDownloader.sniffCurrentMedia(paneId);
+  });
+
+  ipcMain.handle('media:download', async (_, request: MediaDownloadRequest) => {
+    return mediaDownloader.startMediaDownload(request);
+  });
+
+  ipcMain.handle('media:getBinaryStatus', async () => {
+    return mediaDownloader.getBinaryStatus();
+  });
+
+  ipcMain.handle('media:installBinaries', async () => {
+    return mediaDownloader.installBinaries();
+  });
+
+  ipcMain.handle('media:openFolder', async (_, targetPath?: string) => {
+    return mediaDownloader.openDownloadFolder(targetPath);
   });
 
   // Window Controls

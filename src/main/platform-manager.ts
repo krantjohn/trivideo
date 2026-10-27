@@ -413,6 +413,18 @@ export class PlatformManager {
     wc.on('leave-html-full-screen', () => {
       this.handleLeaveFullScreen(platform);
     });
+
+    // Multi-pane focus awareness: clicking/focusing inside a WebContentsView pane
+    // automatically marks that pane as the last activated pane.
+    wc.on('focus', () => {
+      if (this.layoutMode !== 'single') {
+        const visible = this.getVisiblePanes();
+        const pane = visible.find((p) => p.platform === platform);
+        if (pane && this.focusedPaneId !== pane.id) {
+          this.setFocusedPane(pane.id as PaneId);
+        }
+      }
+    });
   }
 
   public setNavChangeCallback(cb: (state: NavigationState) => void): void {
@@ -1064,6 +1076,47 @@ export class PlatformManager {
 
   public getActivePlatform(): PlatformId {
     return this.activePlatform;
+  }
+
+  public getPlatformView(platform: PlatformId): WebContentsView | undefined {
+    return this.platformViews.get(platform);
+  }
+
+  public resolveTargetPane(requestedPaneId?: string): {
+    paneId: string;
+    paneLabel: string;
+    platform: PlatformId;
+    view: WebContentsView | undefined;
+  } {
+    if (this.layoutMode === 'single') {
+      const platform = this.activePlatform;
+      return {
+        paneId: 'pane-1',
+        paneLabel: `单屏 · ${PLATFORM_CONFIGS[platform]?.name || platform}`,
+        platform,
+        view: this.platformViews.get(platform),
+      };
+    }
+
+    const visible = this.getVisiblePanes();
+    let normalizedId = requestedPaneId || this.focusedPaneId || 'pane-1';
+    if (normalizedId === 'left') normalizedId = 'pane-1';
+    else if (normalizedId === 'right') normalizedId = 'pane-2';
+
+    let targetIndex = visible.findIndex((p) => p.id === normalizedId);
+    if (targetIndex === -1) {
+      targetIndex = 0;
+    }
+
+    const targetPane = visible[targetIndex] || { id: 'pane-1', platform: this.activePlatform };
+    const platform = targetPane.platform;
+    const screenNumber = targetIndex + 1;
+    return {
+      paneId: targetPane.id,
+      paneLabel: `屏幕 ${screenNumber} · ${PLATFORM_CONFIGS[platform]?.name || platform}`,
+      platform,
+      view: this.platformViews.get(platform),
+    };
   }
 
   public getPlatformConfigs(): PlatformConfig[] {

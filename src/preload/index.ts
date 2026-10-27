@@ -13,6 +13,8 @@ import {
   SplitConfig,
   SplitBounds,
   ThemeId,
+  MediaDownloadRequest,
+  MediaDownloadTask,
 } from '../types';
 
 const api: ElectronAPI = {
@@ -140,6 +142,21 @@ const api: ElectronAPI = {
       ipcRenderer.removeListener('window:fullscreenChanged', handler);
     };
   },
+
+  // Single-Item Manual Media Sniffing & Watermark-Free Download (Local Private-Dev Only)
+  sniffCurrentMedia: (paneId?: string) => ipcRenderer.invoke('media:sniff', paneId),
+  startMediaDownload: (request: MediaDownloadRequest) => ipcRenderer.invoke('media:download', request),
+  getBinaryStatus: () => ipcRenderer.invoke('media:getBinaryStatus'),
+  installBinaries: () => ipcRenderer.invoke('media:installBinaries'),
+  openDownloadFolder: (targetPath?: string) => ipcRenderer.invoke('media:openFolder', targetPath),
+  onMediaDownloadProgress: (callback: (task: MediaDownloadTask) => void) => {
+    const handler = (_: any, task: MediaDownloadTask) => callback(task);
+    ipcRenderer.on('media:downloadProgress', handler);
+    return () => {
+      ipcRenderer.removeListener('media:downloadProgress', handler);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld('triVideoAPI', api);
+

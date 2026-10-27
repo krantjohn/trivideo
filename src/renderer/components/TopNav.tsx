@@ -13,6 +13,7 @@ import {
   Columns2,
   Columns3,
   LayoutGrid,
+  Download,
 } from 'lucide-react';
 import {
   PlatformId,
@@ -45,6 +46,8 @@ interface TopNavProps {
   layoutMode?: LayoutMode;
   onToggleLayoutMode?: (mode: LayoutMode) => void;
   theme?: ThemeId;
+  onOpenDownloadModal?: () => void;
+  isDownloading?: boolean;
 }
 
 export const TopNav: React.FC<TopNavProps> = ({
@@ -66,6 +69,8 @@ export const TopNav: React.FC<TopNavProps> = ({
   layoutMode = 'single',
   onToggleLayoutMode,
   theme,
+  onOpenDownloadModal,
+  isDownloading = false,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -291,6 +296,38 @@ export const TopNav: React.FC<TopNavProps> = ({
           </button>
         )}
       </div>
+
+      {/* 5B. Single-Item Media Sniff & Watermark-Free Download Trigger */}
+      {onOpenDownloadModal && (
+        <button
+          type="button"
+          data-id="btn-media-download"
+          onClick={onOpenDownloadModal}
+          title="单次媒体嗅探与无水印下载 (视频 / 音频 / 高清图文)"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '5px',
+            padding: '6px 11px',
+            borderRadius: 'var(--radius-full)',
+            backgroundColor: isDownloading ? 'rgba(0, 174, 236, 0.18)' : 'var(--bg-surface)',
+            border: isDownloading ? '1px solid var(--accent-primary)' : '1px solid var(--border-normal)',
+            color: isDownloading ? 'var(--accent-primary)' : 'var(--text-primary)',
+            fontSize: '12px',
+            fontWeight: 600,
+            cursor: 'pointer',
+            flexShrink: 0,
+          }}
+          className="no-drag hover-btn"
+        >
+          {isDownloading ? (
+            <Loader2 size={14} className="spin-animation" color="var(--accent-primary)" />
+          ) : (
+            <Download size={14} color="var(--accent-primary)" />
+          )}
+          <span>嗅探下载</span>
+        </button>
+      )}
 
       {/* Layout Mode Toggle (Single, Split, Triple, Quad) */}
       {onToggleLayoutMode && (
