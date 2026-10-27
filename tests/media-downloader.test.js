@@ -119,6 +119,7 @@ const { PlatformManager } = require('../dist/main/platform-manager');
 const {
   MediaDownloader,
   isUiIconOrAvatarUrl,
+  isSeparatedDashStream,
   normalizeWatermarkFreeVideoUrl,
   normalizeHighResImageUrl,
   classifyNetworkMediaUrl,
@@ -188,6 +189,11 @@ test('Engine A Helpers: Watermark-free URL normalization and high-res image extr
   const ksImgRaw = 'https://tx2.a.yximgs.com/ufile/atlas/NTIxMjM0_0.webp?clientCacheKey=3x123_b.jpg';
   const ksImgClean = normalizeHighResImageUrl(ksImgRaw, 'kuaishou');
   assert.equal(ksImgClean, 'https://tx2.a.yximgs.com/ufile/atlas/NTIxMjM0_0.webp');
+
+  // 6. Douyin watermarked image template -> ~tplv-obj.image
+  const dyImgRaw = 'https://p3-pc-sign.douyinpic.com/tos-cn-i-0813/abc123~tplv-dy-water-v2:540:960.webp?x-expires=123';
+  const dyImgClean = normalizeHighResImageUrl(dyImgRaw, 'douyin');
+  assert.ok(dyImgClean.includes('~tplv-obj.image'), 'Douyin watermark template should normalize to ~tplv-obj.image');
 });
 
 test('Engine A Helpers: UI Icon & Avatar Filter accurately rejects icons and keeps real post images', () => {
@@ -199,6 +205,7 @@ test('Engine A Helpers: UI Icon & Avatar Filter accurately rejects icons and kee
   assert.equal(isUiIconOrAvatarUrl('https://i0.hdslb.com/bfs/new_dyn/highres_artwork.png'), false);
   assert.equal(isUiIconOrAvatarUrl('https://sns-webpic-qc.xhscdn.com/2026/notes_pre_post/1040g00831abcdef1234567890'), false);
   assert.equal(isUiIconOrAvatarUrl('https://p3-pc-sign.douyinpic.com/tos-cn-i-0813/aweme-images-hd.webp'), false);
+  assert.equal(isUiIconOrAvatarUrl('https://p3-pc-sign.douyinpic.com/tos-cn-i-0813/abc123~tplv-obj.image'), false);
 });
 
 test('Engine A Helpers: Passive Network Stream Classifier identifies video, audio, and high-res images', () => {
@@ -210,6 +217,16 @@ test('Engine A Helpers: Passive Network Stream Classifier identifies video, audi
   assert.equal(
     classifyNetworkMediaUrl('https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/12/34/1234-1-30280.m4s', 'audio/mp4', 800000, 'bilibili'),
     'audio'
+  );
+
+  // YouTube range/ump chunks must be ignored in passive sniffer
+  assert.equal(
+    classifyNetworkMediaUrl('https://rr1---sn-abc.googlevideo.com/videoplayback?mime=video%2Fmp4&range=0-12345&ump=1', 'video/mp4', 200000, 'youtube'),
+    null
+  );
+  assert.equal(
+    isSeparatedDashStream('https://rr1---sn-abc.googlevideo.com/videoplayback?mime=video%2Fmp4&aitags=137', 'youtube'),
+    true
   );
 
   // Douyin video stream
@@ -297,7 +314,61 @@ test('Multi-Pane Focus Awareness: Clicking/focusing inside WebContentsView updat
   assert.ok(sniffed.imageUrls[0].startsWith('https://ci.xiaohongshu.com/'));
 });
 
-test('End-to-End Local Download: Engine A Video (.mp4), Audio (.m4a), and High-Res Images (.png) + Anti-Scraping Guard', async () => {
+test('Cross-Post Sniffer Isolation: Navigating from Video/Image Post A to Image Post B does not leak stale streams', async () => {
+  const tmpDir = getTempDir();
+  const storage = new StorageManager(path.join(tmpDir, 'storage.json'));
+  storage.updateSettings({ platformSetupCompleted: true });
+  const win = new MockBrowserWindow();
+  const sessionMgr = new MockSessionManager();
+  const pm = new PlatformManager(win, sessionMgr, storage);
+  const downloader = new MediaDownloader(win, pm, sessionMgr, {
+    binDir: path.join(tmpDir, 'bin'),
+    downloadDir: path.join(tmpDir, 'downloads'),
+    minManualIntervalMs: 5,
+  });
+
+  pm.switchPlatform('xiaohongshu');
+  const xhsView = pm.getPlatformView('xiaohongshu');
+
+  // 1. User visits Post A (recorded passive video and 2 passive images from Post A)
+  await xhsView.webContents.loadURL('https://www.xiaohongshu.com/explore/postA');
+  downloader.recordSniffedStream('xiaohongshu', {
+    url: 'https://sns-video-bd.xhscdn.com/stale_postA_video.mp4',
+    kind: 'video',
+    contentType: 'video/mp4',
+    contentLength: 1000000,
+    timestamp: Date.now(),
+    pageUrl: 'https://www.xiaohongshu.com/explore/postA',
+  });
+  downloader.recordSniffedStream('xiaohongshu', {
+    url: 'https://ci.xiaohongshu.com/notes_pre_post/stale_postA_img1?imageView2/2/w/format/png',
+    kind: 'image',
+    contentType: 'image/png',
+    contentLength: 200000,
+    timestamp: Date.now(),
+    pageUrl: 'https://www.xiaohongshu.com/explore/postA',
+  });
+
+  // 2. User navigates to Image Post B which has 2 images in DOM and no video
+  await xhsView.webContents.loadURL('https://www.xiaohongshu.com/explore/postB');
+  xhsView.webContents.mockDomResult = {
+    title: '笔记B纯图文',
+    isImagePost: true,
+    videoUrl: '',
+    imageUrls: [
+      'https://sns-webpic-qc.xhscdn.com/2026/notes_pre_post/1040g00831postb1111111111!nd_dft_wlteh_webp_3',
+      'https://sns-webpic-qc.xhscdn.com/2026/notes_pre_post/1040g00831postb2222222222!nd_dft_wlteh_webp_3',
+    ],
+  };
+
+  const sniffedB = await downloader.sniffCurrentMedia();
+  assert.equal(sniffedB.isImagePost, true);
+  assert.equal(sniffedB.videoUrl, undefined, 'Stale passive video from Post A must not attach to Image Post B');
+  assert.equal(sniffedB.imageUrls.length, 2, 'Passive images from Post A must not pollute Post B DOM gallery');
+  assert.ok(sniffedB.imageUrls.every((u) => u.includes('postb')));
+});
+
+test('End-to-End Local Download: Engine A Video (.mp4), Audio (.m4a), HLS (.m3u8), and High-Res Images (.png) + Anti-Scraping Guard', async () => {
   const tmpDir = getTempDir();
   const storage = new StorageManager(path.join(tmpDir, 'storage.json'));
   storage.updateSettings({ platformSetupCompleted: true });
@@ -316,6 +387,9 @@ test('End-to-End Local Download: Engine A Video (.mp4), Audio (.m4a), and High-R
   // Start a local HTTP test media server
   const fakeVideoPayload = Buffer.alloc(64 * 1024, 0x42);
   const fakeImagePayload = Buffer.alloc(32 * 1024, 0x89);
+  const fakeSeg1 = Buffer.alloc(16 * 1024, 0x11);
+  const fakeSeg2 = Buffer.alloc(16 * 1024, 0x22);
+
   const server = http.createServer((req, res) => {
     if (req.url.startsWith('/video.mp4')) {
       res.writeHead(200, {
@@ -323,6 +397,24 @@ test('End-to-End Local Download: Engine A Video (.mp4), Audio (.m4a), and High-R
         'Content-Length': String(fakeVideoPayload.length),
       });
       res.end(fakeVideoPayload);
+    } else if (req.url.startsWith('/playlist.m3u8')) {
+      const m3u8Content = [
+        '#EXTM3U',
+        '#EXT-X-VERSION:3',
+        '#EXTINF:4.0,',
+        '/seg1.ts',
+        '#EXTINF:4.0,',
+        '/seg2.ts',
+        '#EXT-X-ENDLIST',
+      ].join('\n');
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+      res.end(m3u8Content);
+    } else if (req.url.startsWith('/seg1.ts')) {
+      res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Content-Length': String(fakeSeg1.length) });
+      res.end(fakeSeg1);
+    } else if (req.url.startsWith('/seg2.ts')) {
+      res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Content-Length': String(fakeSeg2.length) });
+      res.end(fakeSeg2);
     } else if (req.url.startsWith('/img1.png') || req.url.startsWith('/img2.png')) {
       res.writeHead(200, {
         'Content-Type': 'image/png',
@@ -373,7 +465,20 @@ test('End-to-End Local Download: Engine A Video (.mp4), Audio (.m4a), and High-R
     assert.ok(audioTask.outputPath.endsWith('.m4a'));
     assert.equal(fs.statSync(audioTask.outputPath).size, fakeVideoPayload.length);
 
-    // 3. Test High-Res Image Album Save (.png)
+    // 3. Test HLS (.m3u8) Segment Download & Assembly (ensures .m3u8 is not saved as raw text)
+    await new Promise((r) => setTimeout(r, 15));
+    const m3u8Task = await downloader.startMediaDownload({
+      type: 'video',
+      sniffedInfo: {
+        ...sniffedVideo,
+        title: 'HLS流媒体测试',
+        videoUrl: `${baseUrl}/playlist.m3u8`,
+      },
+    });
+    assert.equal(m3u8Task.status, 'completed');
+    assert.equal(fs.statSync(m3u8Task.outputPath).size, fakeSeg1.length + fakeSeg2.length);
+
+    // 4. Test High-Res Image Album Save (.png)
     await new Promise((r) => setTimeout(r, 15));
     const imageSniffed = {
       ...sniffedVideo,
@@ -392,13 +497,125 @@ test('End-to-End Local Download: Engine A Video (.mp4), Audio (.m4a), and High-R
     assert.ok(fs.existsSync(imgTask.savedFiles[0]));
     assert.ok(fs.existsSync(imgTask.savedFiles[1]));
 
-    // 4. Test Anti-Scraping Guard: Reject batch array input
+    // 5. Test Anti-Scraping Guard: Reject batch array input
     await assert.rejects(
       async () => {
         await downloader.startMediaDownload([{ type: 'video' }]);
       },
       /严禁批量请求/
     );
+  } finally {
+    server.close();
+  }
+});
+
+test('Corrupted or Missing bin/ffmpeg.exe Resilience: Bilibili DASH fallback & Audio fallback', async () => {
+  const tmpDir = getTempDir();
+  const storage = new StorageManager(path.join(tmpDir, 'storage.json'));
+  storage.updateSettings({ platformSetupCompleted: true });
+  const win = new MockBrowserWindow();
+  const sessionMgr = new MockSessionManager();
+  const pm = new PlatformManager(win, sessionMgr, storage);
+
+  const downloadDir = path.join(tmpDir, 'downloads');
+  const binDir = path.join(tmpDir, 'bin');
+  fs.mkdirSync(binDir, { recursive: true });
+
+  // 1. 0-byte ffmpeg.exe must be rejected by getBinaryStatus()
+  const isWin = process.platform === 'win32';
+  const ffmpegFile = path.join(binDir, isWin ? 'ffmpeg.exe' : 'ffmpeg');
+  fs.writeFileSync(ffmpegFile, '');
+
+  const downloader = new MediaDownloader(win, pm, sessionMgr, {
+    binDir,
+    downloadDir,
+    minManualIntervalMs: 5,
+  });
+  assert.equal(downloader.getBinaryStatus().ffmpegAvailable, false, '0-byte ffmpeg binary must be treated as unavailable');
+
+  // 2. Non-empty corrupted ffmpeg.exe must gracefully fall back during Audio & Bilibili DASH downloads
+  fs.writeFileSync(ffmpegFile, 'CORRUPTED_NOT_A_VALID_PE_BINARY');
+  if (!isWin) fs.chmodSync(ffmpegFile, 0o755);
+
+  const fakeProgMp4 = Buffer.alloc(48 * 1024, 0x55);
+  const fakeAudioPayload = Buffer.alloc(24 * 1024, 0x33);
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/dash-v.m4s')) {
+      res.writeHead(200, { 'Content-Type': 'video/iso.segment', 'Content-Length': '1024' });
+      res.end(Buffer.alloc(1024, 0x11));
+    } else if (req.url.startsWith('/dash-a.m4s')) {
+      res.writeHead(200, { 'Content-Type': 'audio/mp4', 'Content-Length': String(fakeAudioPayload.length) });
+      res.end(fakeAudioPayload);
+    } else if (req.url.startsWith('/fallback-progressive.mp4')) {
+      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': String(fakeProgMp4.length) });
+      res.end(fakeProgMp4);
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    pm.switchPlatform('bilibili');
+    const biliView = pm.getPlatformView('bilibili');
+    // Mock tryFetchBilibiliProgressiveMp4 response on executeJavaScript
+    biliView.webContents.mockDomResult = `${baseUrl}/fallback-progressive.mp4`;
+
+    // Audio download with corrupted ffmpeg.exe must preserve the downloaded audio stream as .m4a
+    await new Promise((r) => setTimeout(r, 15));
+    const audioTask = await downloader.startMediaDownload({
+      type: 'audio',
+      sniffedInfo: {
+        platform: 'bilibili',
+        paneId: 'pane-1',
+        paneLabel: '单屏 · 哔哩哔哩',
+        pageUrl: 'https://www.bilibili.com/video/BV1test',
+        title: 'B站音频损坏FFmpeg兜底测试',
+        hasVideo: true,
+        hasAudio: true,
+        hasImages: false,
+        isImagePost: false,
+        videoUrl: `${baseUrl}/dash-v.m4s`,
+        audioUrl: `${baseUrl}/dash-a.m4s`,
+        imageUrls: [],
+        qualityLabel: 'B站 DASH',
+        engineRecommended: 'engine-a',
+        sniffTimestamp: Date.now(),
+      },
+    });
+    assert.equal(audioTask.status, 'completed');
+    assert.ok(audioTask.outputPath.endsWith('.m4a'), 'Should fallback to .m4a when ffmpeg is corrupted');
+    assert.equal(fs.statSync(audioTask.outputPath).size, fakeAudioPayload.length);
+
+    // Bilibili DASH video download with corrupted ffmpeg.exe must fallback to progressive MP4 instead of saving mute .m4s
+    await new Promise((r) => setTimeout(r, 15));
+    const videoTask = await downloader.startMediaDownload({
+      type: 'video',
+      sniffedInfo: {
+        platform: 'bilibili',
+        paneId: 'pane-1',
+        paneLabel: '单屏 · 哔哩哔哩',
+        pageUrl: 'https://www.bilibili.com/video/BV1test',
+        title: 'B站视频损坏FFmpeg兜底测试',
+        hasVideo: true,
+        hasAudio: true,
+        hasImages: false,
+        isImagePost: false,
+        videoUrl: `${baseUrl}/dash-v.m4s`,
+        audioUrl: `${baseUrl}/dash-a.m4s`,
+        imageUrls: [],
+        qualityLabel: 'B站 DASH',
+        engineRecommended: 'engine-a',
+        sniffTimestamp: Date.now(),
+      },
+    });
+    assert.equal(videoTask.status, 'completed');
+    assert.ok(videoTask.outputPath.endsWith('.mp4'));
+    assert.equal(fs.statSync(videoTask.outputPath).size, fakeProgMp4.length);
   } finally {
     server.close();
   }
@@ -441,5 +658,7 @@ test('UI Components Verification: TopNav trigger, DownloadModal 3 buttons, image
   assert.ok(modalCode.includes('一键打开所在文件夹'), 'DownloadProgressBar must support "一键打开所在文件夹"');
   assert.ok(appCode.includes('<DownloadModal'), 'App.tsx must mount DownloadModal');
   assert.ok(appCode.includes('<DownloadProgressBar'), 'App.tsx must mount non-blocking DownloadProgressBar');
+  assert.ok(appCode.includes('sniffRequestIdRef'), 'App.tsx must guard against mid-sniff pane switch race conditions');
 });
+
 

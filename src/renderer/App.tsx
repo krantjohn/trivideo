@@ -502,23 +502,30 @@ export const App: React.FC = () => {
   };
 
   // Single-item Media Sniffing & Watermark-Free Download Handlers
+  const sniffRequestIdRef = useRef<number>(0);
+
   const handleSniffMedia = async (paneId?: string) => {
+    const reqId = ++sniffRequestIdRef.current;
     setIsSniffingMedia(true);
     try {
       const [info, bin] = await Promise.all([
         triVideoService.sniffCurrentMedia(paneId),
         triVideoService.getBinaryStatus(),
       ]);
+      if (reqId !== sniffRequestIdRef.current) return;
       setSniffedMedia(info);
       setBinaryStatus(bin);
       if (info?.paneId) {
         setSelectedDownloadPane(info.paneId);
       }
     } catch (err) {
+      if (reqId !== sniffRequestIdRef.current) return;
       console.error('Sniff error:', err);
       showToast('嗅探当前窗口媒体失败，请重试');
     } finally {
-      setIsSniffingMedia(false);
+      if (reqId === sniffRequestIdRef.current) {
+        setIsSniffingMedia(false);
+      }
     }
   };
 
@@ -558,12 +565,16 @@ export const App: React.FC = () => {
     preferredEngine?: MediaEngineType
   ) => {
     try {
+      const matchingSniff =
+        sniffedMedia && (!sniffedMedia.paneId || sniffedMedia.paneId === selectedDownloadPane)
+          ? sniffedMedia
+          : undefined;
       const finalTask = await triVideoService.startMediaDownload({
         paneId: selectedDownloadPane,
-        platform: sniffedMedia?.platform,
+        platform: matchingSniff?.platform,
         type,
         preferredEngine,
-        sniffedInfo: sniffedMedia || undefined,
+        sniffedInfo: matchingSniff,
       });
       setDownloadTask(finalTask);
       if (finalTask.status === 'completed') {

@@ -92,10 +92,27 @@ export function isUiIconOrAvatarUrl(url: string): boolean {
     'c5_100x100',
     'c5_168x168',
     '~tplv-dy-aweme-avatar',
-    '~tplv-obj.image',
   ];
 
   return blacklistPatterns.some((pat) => lower.includes(pat));
+}
+
+/**
+ * Check if a video stream URL is a separated video-only DASH track (e.g. .m4s or YouTube adaptive videoplayback)
+ * that cannot be saved directly as a standalone .mp4 with audio without merging.
+ */
+export function isSeparatedDashStream(url: string, platform: PlatformId): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const lower = url.toLowerCase();
+  if (lower.includes('.m4s')) return true;
+  if (
+    platform === 'youtube' &&
+    lower.includes('googlevideo.com/videoplayback') &&
+    (lower.includes('mime=video') || lower.includes('aitags=') || lower.includes('ump=1') || lower.includes('range='))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -150,6 +167,11 @@ export function normalizeHighResImageUrl(url: string, platform: PlatformId): str
       }
       return noBang;
     }
+  } else if (platform === 'douyin') {
+    // Convert Douyin watermarked image templates (~tplv-dy-water...) to original object image (~tplv-obj.image)
+    if (cleaned.includes('douyinpic.com/') && cleaned.includes('~tplv-dy-water')) {
+      cleaned = cleaned.replace(/~tplv-dy-water[^.?]+(\.[a-zA-Z0-9]+)?/, '~tplv-obj.image');
+    }
   } else if (platform === 'kuaishou') {
     // Strip Kuaishou thumbnail resize query parameters if present
     if (cleaned.includes('yximgs.com/')) {
@@ -190,7 +212,7 @@ export function classifyNetworkMediaUrl(
   }
 
   // 1. Bilibili DASH .m4s streams (distinguish audio vs video track IDs)
-  if (platform === 'bilibili' && (lowerUrl.includes('bilivideo.com') || lowerUrl.includes('bilivideo.cn'))) {
+  if (platform === 'bilibili' && (lowerUrl.includes('bilivideo.') || lowerUrl.includes('/upgcxcode/'))) {
     if (lowerUrl.includes('.m4s')) {
       if (
         lowerUrl.includes('30280.m4s') ||
@@ -209,8 +231,11 @@ export function classifyNetworkMediaUrl(
     }
   }
 
-  // 2. YouTube googlevideo playback streams
+  // 2. YouTube googlevideo playback streams (skip UMP/byte-range partial fragments)
   if (platform === 'youtube' && lowerUrl.includes('googlevideo.com/videoplayback')) {
+    if (lowerUrl.includes('ump=1') || /[?&]range=\d+-\d+/i.test(lowerUrl)) {
+      return null;
+    }
     if (lowerUrl.includes('mime=audio') || lowerType.startsWith('audio/')) {
       return 'audio';
     }
@@ -380,12 +405,23 @@ export class MediaDownloader {
         const kind = classifyNetworkMediaUrl(url, contentType, contentLength, platform);
         if (!kind) return;
 
+        let currentPageUrl: string | undefined;
+        try {
+          const view = this.platformManager?.getPlatformView(platform);
+          if (view && !view.webContents.isDestroyed()) {
+            currentPageUrl = view.webContents.getURL() || undefined;
+          }
+        } catch {
+          // ignore
+        }
+
         this.recordSniffedStream(platform, {
           url: kind === 'video' ? normalizeWatermarkFreeVideoUrl(url, platform) : kind === 'image' ? normalizeHighResImageUrl(url, platform) : url,
           kind,
           contentType,
           contentLength,
           timestamp: Date.now(),
+          pageUrl: currentPageUrl,
         });
       } catch {
         // Passive listener must never throw
@@ -415,6 +451,16 @@ export class MediaDownloader {
     return [...(this.sniffedStreams.get(platform) || [])];
   }
 
+  private isValidExecutableFile(filePath: string): boolean {
+    try {
+      if (!fs.existsSync(filePath)) return false;
+      const stat = fs.statSync(filePath);
+      return stat.isFile() && stat.size > 0;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Locate executable in local bin/ directory first, then system PATH.
    */
@@ -424,7 +470,7 @@ export class MediaDownloader {
 
     // 1. Check local project bin/ directory
     const localBinPath = path.join(this.binDir, exeName);
-    if (fs.existsSync(localBinPath)) {
+    if (this.isValidExecutableFile(localBinPath)) {
       return localBinPath;
     }
 
@@ -432,7 +478,7 @@ export class MediaDownloader {
     try {
       if (app && typeof app.getPath === 'function') {
         const userDataBin = path.join(app.getPath('userData'), 'bin', exeName);
-        if (fs.existsSync(userDataBin)) {
+        if (this.isValidExecutableFile(userDataBin)) {
           return userDataBin;
         }
       }
@@ -446,7 +492,7 @@ export class MediaDownloader {
       const res = spawnSync(cmd, [exeName], { encoding: 'utf-8', timeout: 2500, windowsHide: true });
       if (res.status === 0 && res.stdout) {
         const firstLine = res.stdout.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
-        if (firstLine && fs.existsSync(firstLine)) {
+        if (firstLine && this.isValidExecutableFile(firstLine)) {
           return firstLine;
         }
       }
@@ -558,11 +604,11 @@ export class MediaDownloader {
     const config = PLATFORM_CONFIGS[platform];
 
     const passiveList = this.getSniffedStreams(platform);
-    const latestPassiveVideo = passiveList.find((r) => r.kind === 'video')?.url;
-    const latestPassiveAudio = passiveList.find((r) => r.kind === 'audio')?.url;
-    const passiveImages = passiveList.filter((r) => r.kind === 'image').map((r) => r.url);
 
     if (!view || view.webContents.isDestroyed()) {
+      const latestPassiveVideo = passiveList.find((r) => r.kind === 'video')?.url;
+      const latestPassiveAudio = passiveList.find((r) => r.kind === 'audio')?.url;
+      const passiveImages = passiveList.filter((r) => r.kind === 'image').map((r) => r.url);
       return {
         platform,
         paneId: resolved.paneId,
@@ -586,6 +632,13 @@ export class MediaDownloader {
     const pageUrl = wc.getURL() || config.homeUrl;
     const pageTitle = wc.getTitle() || config.name;
 
+    // Prefer passive network records captured on the current pageUrl to avoid cross-post contamination
+    const pageMatchedPassive = passiveList.filter((r) => !r.pageUrl || r.pageUrl === pageUrl);
+    const effectivePassive = pageMatchedPassive.length > 0 ? pageMatchedPassive : passiveList;
+    const latestPassiveVideo = effectivePassive.find((r) => r.kind === 'video')?.url;
+    const latestPassiveAudio = effectivePassive.find((r) => r.kind === 'audio')?.url;
+    const passiveImages = effectivePassive.filter((r) => r.kind === 'image').map((r) => r.url);
+
     let domInfo: {
       title?: string;
       author?: string;
@@ -599,19 +652,24 @@ export class MediaDownloader {
     } = {};
 
     try {
-      domInfo = (await wc.executeJavaScript(this.buildDomExtractionScript(platform))) || {};
+      const execPromise = Promise.resolve(wc.executeJavaScript(this.buildDomExtractionScript(platform)));
+      const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500));
+      domInfo = (await Promise.race([execPromise, timeoutPromise])) || {};
     } catch {
       domInfo = {};
     }
 
-    const rawVideoUrl = domInfo.videoUrl || latestPassiveVideo || '';
+    // If current DOM explicitly identifies an image post without video, do not attach stale passive video URLs
+    const rawVideoUrl = domInfo.videoUrl || (domInfo.isImagePost ? '' : latestPassiveVideo || '');
     const videoUrl = rawVideoUrl ? normalizeWatermarkFreeVideoUrl(rawVideoUrl, platform) : undefined;
-    const audioUrl = domInfo.audioUrl || latestPassiveAudio || undefined;
+    const audioUrl = domInfo.audioUrl || (domInfo.isImagePost ? undefined : latestPassiveAudio) || undefined;
 
-    // Combine and deduplicate high-res original images from DOM and passive sniffer
+    // Use current post's DOM gallery images when present; only fall back to passive network images when DOM list is empty
+    const rawCandidateImages =
+      domInfo.imageUrls && domInfo.imageUrls.length > 0 ? domInfo.imageUrls : passiveImages;
     const combinedImages: string[] = [];
     const seenImages = new Set<string>();
-    for (const rawImg of [...(domInfo.imageUrls || []), ...passiveImages]) {
+    for (const rawImg of rawCandidateImages) {
       if (!rawImg || isUiIconOrAvatarUrl(rawImg)) continue;
       const normalized = normalizeHighResImageUrl(rawImg, platform);
       if (normalized && !seenImages.has(normalized)) {
@@ -630,7 +688,7 @@ export class MediaDownloader {
     const hasImages = combinedImages.length > 0 || Boolean(domInfo.coverUrl);
 
     let engineRecommended: MediaEngineType = 'engine-a';
-    if (platform === 'youtube' && !videoUrl) {
+    if (platform === 'youtube' && (!videoUrl || isSeparatedDashStream(videoUrl, 'youtube'))) {
       engineRecommended = 'engine-b';
     } else if (platform === 'bilibili' && !videoUrl && !isImagePost) {
       engineRecommended = 'engine-b';
@@ -694,21 +752,33 @@ export class MediaDownloader {
           const ogImg = document.querySelector('meta[property="og:image"]')?.getAttribute('content');
           if (ogImg) result.coverUrl = ogImg;
 
+          const getDirectHttpSrc = (v) => {
+            if (!v) return '';
+            const sources = Array.from(v.querySelectorAll('source')).map(s => s.src).filter(Boolean);
+            return sources.find(s => s.startsWith('http')) ||
+              ((v.currentSrc && v.currentSrc.startsWith('http')) ? v.currentSrc : '') ||
+              ((v.src && v.src.startsWith('http')) ? v.src : '');
+          };
+
           // Helper to find the active / largest visible <video> element on page
           const findBestVideoElement = () => {
             const videos = Array.from(document.querySelectorAll('video'));
             if (videos.length === 0) return null;
-            // Prefer playing video or largest visible in viewport
             let best = null;
             let bestScore = -1;
             for (const v of videos) {
               const rect = v.getBoundingClientRect();
-              const inViewport = rect.bottom > 0 && rect.top < window.innerHeight && rect.width > 100 && rect.height > 100;
+              const inViewport = window.innerHeight > 0 && window.innerWidth > 0 &&
+                rect.bottom > 0 && rect.top < window.innerHeight && rect.width > 100 && rect.height > 100;
               let score = 0;
+              if (v.closest && v.closest('[data-e2e="feed-active-video"], .swiper-slide-active, .active-video')) {
+                score += 2000;
+              }
               if (!v.paused && v.readyState >= 2) score += 1000;
+              if (v.currentTime > 0 && v.readyState >= 1) score += 400;
               if (inViewport) score += 500 + (rect.width * rect.height) / 1000;
-              const src = v.currentSrc || v.src || v.querySelector('source')?.src || '';
-              if (src && !src.startsWith('blob:')) score += 300;
+              const directSrc = getDirectHttpSrc(v);
+              if (directSrc) score += 300;
               if (score > bestScore) {
                 bestScore = score;
                 best = v;
@@ -719,10 +789,7 @@ export class MediaDownloader {
 
           const bestVideo = findBestVideoElement();
           if (bestVideo) {
-            const sources = Array.from(bestVideo.querySelectorAll('source')).map(s => s.src).filter(Boolean);
-            const directSrc = sources.find(s => s.startsWith('http')) ||
-              ((bestVideo.currentSrc && bestVideo.currentSrc.startsWith('http')) ? bestVideo.currentSrc : '') ||
-              ((bestVideo.src && bestVideo.src.startsWith('http')) ? bestVideo.src : '');
+            const directSrc = getDirectHttpSrc(bestVideo);
             if (directSrc) {
               result.videoUrl = directSrc;
             }
@@ -735,8 +802,11 @@ export class MediaDownloader {
           if (platform === 'bilibili') {
             const playinfo = window.__playinfo__;
             const initState = window.__INITIAL_STATE__;
+            const domTitle = document.querySelector('h1.video-title, .video-title')?.textContent?.trim();
             if (initState?.videoData?.title) {
               result.title = initState.videoData.title;
+            } else if (domTitle) {
+              result.title = domTitle;
             }
             if (initState?.videoData?.owner?.name) {
               result.author = initState.videoData.owner.name;
@@ -778,8 +848,10 @@ export class MediaDownloader {
             const noteMap = state?.note?.noteDetailMap || {};
             let activeNote = null;
             for (const key of Object.keys(noteMap)) {
-              if (key && noteMap[key]?.note) {
-                activeNote = noteMap[key].note;
+              const entry = noteMap[key];
+              const candidate = entry?.note?.value || entry?.note || entry?.value?.note;
+              if (key && candidate) {
+                activeNote = candidate;
                 if (location.pathname.includes(key)) break;
               }
             }
@@ -805,6 +877,10 @@ export class MediaDownloader {
                 for (const img of activeNote.imageList) {
                   const u = img.urlDefault || img.urlPre || (img.infoList && img.infoList[0]?.url) || '';
                   if (u) result.imageUrls.push(u);
+                  if (!result.videoUrl && img.stream?.h264?.[0]?.masterUrl) {
+                    result.videoUrl = img.stream.h264[0].masterUrl;
+                    result.qualityLabel = '小红书实况图文视频流';
+                  }
                 }
                 if (activeNote.type !== 'video' && !originKey) {
                   result.isImagePost = true;
@@ -826,16 +902,25 @@ export class MediaDownloader {
               if (!result.videoUrl) result.isImagePost = true;
             }
           } else if (platform === 'douyin') {
-            const titleEl = document.querySelector('[data-e2e="video-desc"], .video-info-detail .title, .arnSiSbK');
+            // Scope to active feed slide if inside Douyin vertical feed swiper
+            const activeRoot = document.querySelector('[data-e2e="feed-active-video"]') || document;
+            const activeVideoEl = activeRoot !== document ? activeRoot.querySelector('video') : null;
+            if (activeVideoEl) {
+              const activeDirectSrc = getDirectHttpSrc(activeVideoEl);
+              if (activeDirectSrc) result.videoUrl = activeDirectSrc;
+            }
+            const titleEl = activeRoot.querySelector('[data-e2e="video-desc"], .video-info-detail .title, .arnSiSbK') ||
+              document.querySelector('[data-e2e="video-desc"], .video-info-detail .title, .arnSiSbK');
             if (titleEl && titleEl.textContent?.trim()) {
               result.title = titleEl.textContent.trim().slice(0, 80);
             }
-            const authorEl = document.querySelector('[data-e2e="video-author-name"], [data-e2e="user-title"]');
+            const authorEl = activeRoot.querySelector('[data-e2e="video-author-name"], [data-e2e="user-title"]') ||
+              document.querySelector('[data-e2e="video-author-name"], [data-e2e="user-title"]');
             if (authorEl && authorEl.textContent?.trim()) {
               result.author = authorEl.textContent.trim();
             }
             // Douyin图文作品检测
-            const dyImgs = Array.from(document.querySelectorAll(
+            const dyImgs = Array.from(activeRoot.querySelectorAll(
               '[data-e2e="aweme-images"] img, .focusPanel img, .swiper-slide:not(.swiper-slide-duplicate) img[src*="douyinpic.com"]'
             ))
               .map(img => img.getAttribute('src') || '')
@@ -850,7 +935,7 @@ export class MediaDownloader {
               result.qualityLabel = '抖音高清无水印原片流';
             }
           } else if (platform === 'kuaishou') {
-            const ksTitle = document.querySelector('.video-info-title, . caption-container, .kwai-player-title');
+            const ksTitle = document.querySelector('.video-info-title, .caption-container, .kwai-player-title');
             if (ksTitle && ksTitle.textContent?.trim()) {
               result.title = ksTitle.textContent.trim().slice(0, 80);
             }
@@ -867,15 +952,17 @@ export class MediaDownloader {
               result.qualityLabel = '快手高清无水印直链';
             }
           } else if (platform === 'youtube') {
-            const ytResp = window.ytInitialPlayerResponse;
-            if (ytResp?.videoDetails) {
-              if (ytResp.videoDetails.title) result.title = ytResp.videoDetails.title;
-              if (ytResp.videoDetails.author) result.author = ytResp.videoDetails.author;
-              if (ytResp.videoDetails.videoId) {
-                result.coverUrl = 'https://i.ytimg.com/vi/' + ytResp.videoDetails.videoId + '/maxresdefault.jpg';
+            const moviePlayer = document.getElementById('movie_player');
+            const playerResp = (moviePlayer && typeof moviePlayer.getPlayerResponse === 'function' ? moviePlayer.getPlayerResponse() : null) ||
+              window.ytInitialPlayerResponse;
+            if (playerResp?.videoDetails) {
+              if (playerResp.videoDetails.title) result.title = playerResp.videoDetails.title;
+              if (playerResp.videoDetails.author) result.author = playerResp.videoDetails.author;
+              if (playerResp.videoDetails.videoId) {
+                result.coverUrl = 'https://i.ytimg.com/vi/' + playerResp.videoDetails.videoId + '/maxresdefault.jpg';
               }
             }
-            const formats = ytResp?.streamingData?.formats || [];
+            const formats = playerResp?.streamingData?.formats || [];
             if (Array.isArray(formats) && formats.length > 0) {
               const bestFmt = formats.find(f => f.url && f.mimeType?.includes('mp4')) || formats.find(f => f.url);
               if (bestFmt?.url) {
@@ -883,7 +970,7 @@ export class MediaDownloader {
                 result.qualityLabel = 'YouTube 直链流 (' + (bestFmt.qualityLabel || 'HD') + ')';
               }
             }
-            const adaptive = ytResp?.streamingData?.adaptiveFormats || [];
+            const adaptive = playerResp?.streamingData?.adaptiveFormats || [];
             if (Array.isArray(adaptive) && adaptive.length > 0) {
               const bestAudio = adaptive.find(f => f.url && f.mimeType?.startsWith('audio/'));
               if (bestAudio?.url) {
@@ -1032,78 +1119,112 @@ export class MediaDownloader {
     headers: Record<string, string>
   ): Promise<MediaDownloadTask> {
     const binStatus = this.getBinaryStatus();
+
+    // Respect explicit Engine B selection when yt-dlp is available
+    if (!requestEngineAllowsA(task.engine) && binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
+      return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'audio', binStatus);
+    }
+
     const directAudioUrl = sniffed.audioUrl;
-    const directVideoUrl = sniffed.videoUrl;
+    // Never use a video-only separated DASH track (.m4s or mime=video) as an audio source
+    const usableVideoForAudio =
+      sniffed.videoUrl && !isSeparatedDashStream(sniffed.videoUrl, task.platform) && !/\.m3u8(\?|$)/i.test(sniffed.videoUrl)
+        ? sniffed.videoUrl
+        : undefined;
 
-    // 1. Engine A: Direct audio stream or video stream with optional ffmpeg conversion
-    if (directAudioUrl || directVideoUrl) {
+    // 1. Engine A: Direct audio stream or progressive video stream with optional ffmpeg conversion
+    if ((directAudioUrl || usableVideoForAudio) && requestEngineAllowsA(task.engine)) {
       task.engine = 'engine-a';
-      const sourceUrl = directAudioUrl || directVideoUrl!;
+      const sourceUrl = directAudioUrl || usableVideoForAudio!;
 
-      if (binStatus.ffmpegAvailable && binStatus.ffmpegPath) {
-        const tempInput = path.join(os.tmpdir(), `trivideo-audio-src-${Date.now()}.tmp`);
-        const finalMp3 = path.join(this.downloadDir, `${safeTitle}.mp3`);
-        try {
-          task.statusText = '正在下载音频源流 (引擎 A)...';
+      try {
+        if (binStatus.ffmpegAvailable && binStatus.ffmpegPath) {
+          const tempInput = path.join(os.tmpdir(), `trivideo-audio-src-${Date.now()}.tmp`);
+          const finalMp3 = path.join(this.downloadDir, `${safeTitle}.mp3`);
+          try {
+            task.statusText = '正在下载音频源流 (引擎 A)...';
+            this.emitProgress(task);
+
+            await this.downloadFileWithRedirects(sourceUrl, tempInput, headers, (transferred, total) => {
+              task.transferredBytes = transferred;
+              task.totalBytes = total;
+              task.percent = total > 0 ? Math.min(85, Math.round((transferred / total) * 85)) : 50;
+              task.statusText = `正在下载音频流 (${task.percent}%)...`;
+              this.emitProgress(task);
+            });
+
+            task.status = 'merging';
+            task.percent = 90;
+            task.statusText = '正在使用 FFmpeg 提取高音质 MP3...';
+            this.emitProgress(task);
+
+            try {
+              await this.runSubprocess(binStatus.ffmpegPath, [
+                '-y',
+                '-i',
+                tempInput,
+                '-vn',
+                '-acodec',
+                'libmp3lame',
+                '-q:a',
+                '2',
+                finalMp3,
+              ]);
+
+              task.status = 'completed';
+              task.percent = 100;
+              task.outputPath = finalMp3;
+              task.statusText = '纯音频提取完成 (.mp3)';
+              this.emitProgress(task);
+              return task;
+            } catch {
+              // Graceful fallback if ffmpeg binary is corrupted or lacks libmp3lame: preserve downloaded stream as .m4a
+              if (fs.existsSync(tempInput) && fs.statSync(tempInput).size > 0) {
+                const fallbackExt = sourceUrl.toLowerCase().includes('.mp3') ? '.mp3' : '.m4a';
+                const fallbackAudio = path.join(this.downloadDir, `${safeTitle}${fallbackExt}`);
+                fs.copyFileSync(tempInput, fallbackAudio);
+                task.status = 'completed';
+                task.percent = 100;
+                task.outputPath = fallbackAudio;
+                task.statusText = `音频保存完成 (${fallbackExt})`;
+                this.emitProgress(task);
+                return task;
+              }
+              throw new Error('FFmpeg 音频转换失败');
+            }
+          } finally {
+            if (fs.existsSync(tempInput)) {
+              try { fs.unlinkSync(tempInput); } catch {}
+            }
+          }
+        } else {
+          // Direct save as .m4a when ffmpeg is not installed
+          const ext = sourceUrl.toLowerCase().includes('.mp3') ? '.mp3' : '.m4a';
+          const finalAudio = path.join(this.downloadDir, `${safeTitle}${ext}`);
+          task.statusText = `正在直接提取原声流 (${ext})...`;
           this.emitProgress(task);
 
-          await this.downloadFileWithRedirects(sourceUrl, tempInput, headers, (transferred, total) => {
+          await this.downloadFileWithRedirects(sourceUrl, finalAudio, headers, (transferred, total) => {
             task.transferredBytes = transferred;
             task.totalBytes = total;
-            task.percent = total > 0 ? Math.min(85, Math.round((transferred / total) * 85)) : 50;
-            task.statusText = `正在下载音频流 (${task.percent}%)...`;
+            task.percent = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 60;
+            task.statusText = `正在保存原声音频 (${task.percent}%)...`;
             this.emitProgress(task);
           });
 
-          task.status = 'merging';
-          task.percent = 90;
-          task.statusText = '正在使用 FFmpeg 提取高音质 MP3...';
-          this.emitProgress(task);
-
-          await this.runSubprocess(binStatus.ffmpegPath, [
-            '-y',
-            '-i',
-            tempInput,
-            '-vn',
-            '-acodec',
-            'libmp3lame',
-            '-q:a',
-            '2',
-            finalMp3,
-          ]);
-
           task.status = 'completed';
           task.percent = 100;
-          task.outputPath = finalMp3;
-          task.statusText = '纯音频提取完成 (.mp3)';
+          task.outputPath = finalAudio;
+          task.statusText = `音频保存完成 (${ext})`;
           this.emitProgress(task);
           return task;
-        } finally {
-          if (fs.existsSync(tempInput)) {
-            try { fs.unlinkSync(tempInput); } catch {}
-          }
         }
-      } else {
-        // Direct save as .m4a when ffmpeg is not installed
-        const ext = sourceUrl.toLowerCase().includes('.mp3') ? '.mp3' : '.m4a';
-        const finalAudio = path.join(this.downloadDir, `${safeTitle}${ext}`);
-        task.statusText = `正在直接提取原声流 (${ext})...`;
-        this.emitProgress(task);
-
-        await this.downloadFileWithRedirects(sourceUrl, finalAudio, headers, (transferred, total) => {
-          task.transferredBytes = transferred;
-          task.totalBytes = total;
-          task.percent = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 60;
-          task.statusText = `正在保存原声音频 (${task.percent}%)...`;
-          this.emitProgress(task);
-        });
-
-        task.status = 'completed';
-        task.percent = 100;
-        task.outputPath = finalAudio;
-        task.statusText = `音频保存完成 (${ext})`;
-        this.emitProgress(task);
-        return task;
+      } catch (engineAErr) {
+        // Automatic fallback to Engine B (yt-dlp) if Engine A stream fails and yt-dlp is available
+        if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
+          return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'audio', binStatus);
+        }
+        throw engineAErr;
       }
     }
 
@@ -1122,15 +1243,22 @@ export class MediaDownloader {
     headers: Record<string, string>
   ): Promise<MediaDownloadTask> {
     const binStatus = this.getBinaryStatus();
-    const isDashM4s = Boolean(
-      sniffed.videoUrl &&
-      sniffed.videoUrl.toLowerCase().includes('.m4s') &&
-      sniffed.audioUrl
+
+    // Respect explicit Engine B selection when yt-dlp is available
+    if (!requestEngineAllowsA(task.engine) && binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
+      return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', binStatus);
+    }
+
+    const isSeparatedDash = Boolean(
+      sniffed.videoUrl && isSeparatedDashStream(sniffed.videoUrl, task.platform)
     );
 
-    // Case 1: Bilibili DASH separated video (.m4s) + audio (.m4s)
-    if (isDashM4s && sniffed.videoUrl && sniffed.audioUrl) {
-      if (binStatus.ffmpegAvailable && binStatus.ffmpegPath) {
+    // Case 1: Separated DASH video (.m4s or adaptive video-only) + audio track
+    if (isSeparatedDash && requestEngineAllowsA(task.engine)) {
+      let mergedSuccessfully = false;
+      let ffmpegFailed = false;
+
+      if (sniffed.videoUrl && sniffed.audioUrl && binStatus.ffmpegAvailable && binStatus.ffmpegPath) {
         task.engine = 'engine-a';
         const tmpVideo = path.join(os.tmpdir(), `trivideo-v-${Date.now()}.m4s`);
         const tmpAudio = path.join(os.tmpdir(), `trivideo-a-${Date.now()}.m4s`);
@@ -1171,12 +1299,15 @@ export class MediaDownloader {
             finalMp4,
           ]);
 
+          mergedSuccessfully = true;
           task.status = 'completed';
           task.percent = 100;
           task.outputPath = finalMp4;
           task.statusText = '高清无水印视频合并完成 (.mp4)';
           this.emitProgress(task);
           return task;
+        } catch {
+          ffmpegFailed = true;
         } finally {
           if (fs.existsSync(tmpVideo)) {
             try { fs.unlinkSync(tmpVideo); } catch {}
@@ -1185,40 +1316,67 @@ export class MediaDownloader {
             try { fs.unlinkSync(tmpAudio); } catch {}
           }
         }
-      } else if (task.platform === 'bilibili') {
-        // If ffmpeg is not present on Bilibili, try progressive HTML5 MP4 stream from WebView API
-        const progressiveMp4 = await this.tryFetchBilibiliProgressiveMp4(sniffed.platform);
-        if (progressiveMp4) {
-          sniffed.videoUrl = progressiveMp4;
+      }
+
+      if (!mergedSuccessfully) {
+        // Fallback A for Bilibili: fetch progressive HTML5 MP4 stream with combined audio+video
+        if (task.platform === 'bilibili') {
+          const progressiveMp4 = await this.tryFetchBilibiliProgressiveMp4(sniffed.platform);
+          if (progressiveMp4) {
+            sniffed = { ...sniffed, videoUrl: progressiveMp4 };
+          } else if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
+            const effectiveBin = ffmpegFailed
+              ? { ...binStatus, ffmpegAvailable: false, ffmpegPath: null }
+              : binStatus;
+            return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', effectiveBin);
+          } else {
+            throw new Error('当前为 B站音视频分离 DASH 流，需配置本地 FFmpeg 或 yt-dlp 才能合成有声 MP4（请点击「配置 bin/」）');
+          }
         } else if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
-          return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', binStatus);
+          const effectiveBin = ffmpegFailed
+            ? { ...binStatus, ffmpegAvailable: false, ffmpegPath: null }
+            : binStatus;
+          return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', effectiveBin);
+        } else {
+          throw new Error('当前视频为音视频分离 DASH 流，请点击「配置 bin/」安装 yt-dlp / FFmpeg 后再下载');
         }
       }
     }
 
-    // Case 2: Engine A Direct Progressive Video Stream (Douyin, Kuaishou, Xiaohongshu, Bilibili MP4, YouTube Progressive)
-    if (sniffed.videoUrl && requestEngineAllowsA(task.engine)) {
+    // Case 2: Engine A Direct Progressive or HLS (.m3u8) Video Stream
+    if (sniffed.videoUrl && !isSeparatedDashStream(sniffed.videoUrl, task.platform) && requestEngineAllowsA(task.engine)) {
       task.engine = 'engine-a';
       const finalMp4 = path.join(this.downloadDir, `${safeTitle}.mp4`);
       const cleanVideoUrl = normalizeWatermarkFreeVideoUrl(sniffed.videoUrl, task.platform);
 
-      task.statusText = '正在通过引擎 A 下载无水印原片...';
-      this.emitProgress(task);
+      try {
+        if (/\.m3u8(\?|$)/i.test(cleanVideoUrl)) {
+          await this.downloadM3u8Stream(cleanVideoUrl, finalMp4, headers, binStatus, task);
+        } else {
+          task.statusText = '正在通过引擎 A 下载无水印原片...';
+          this.emitProgress(task);
 
-      await this.downloadFileWithRedirects(cleanVideoUrl, finalMp4, headers, (transferred, total) => {
-        task.transferredBytes = transferred;
-        task.totalBytes = total;
-        task.percent = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 50;
-        task.statusText = `正在下载无水印视频 (${task.percent}%)...`;
+          await this.downloadFileWithRedirects(cleanVideoUrl, finalMp4, headers, (transferred, total) => {
+            task.transferredBytes = transferred;
+            task.totalBytes = total;
+            task.percent = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 50;
+            task.statusText = `正在下载无水印视频 (${task.percent}%)...`;
+            this.emitProgress(task);
+          });
+        }
+
+        task.status = 'completed';
+        task.percent = 100;
+        task.outputPath = finalMp4;
+        task.statusText = '无水印视频下载完成 (.mp4)';
         this.emitProgress(task);
-      });
-
-      task.status = 'completed';
-      task.percent = 100;
-      task.outputPath = finalMp4;
-      task.statusText = '无水印视频下载完成 (.mp4)';
-      this.emitProgress(task);
-      return task;
+        return task;
+      } catch (engineAErr) {
+        if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
+          return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', binStatus);
+        }
+        throw engineAErr;
+      }
     }
 
     // Case 3: Engine B (Local yt-dlp + FFmpeg subprocess with WebView cookies)
@@ -1227,6 +1385,133 @@ export class MediaDownloader {
     }
 
     throw new Error('当前页面需要通过引擎 A 播放嗅探或引擎 B (yt-dlp) 解析，请先点击视频播放或配置本地 bin/ 工具');
+  }
+
+  /**
+   * Download and assemble an HLS (.m3u8) stream into a local video file using FFmpeg or native segment concatenation.
+   */
+  private async downloadM3u8Stream(
+    m3u8Url: string,
+    destPath: string,
+    headers: Record<string, string>,
+    binStatus: BinaryToolStatus,
+    task: MediaDownloadTask
+  ): Promise<void> {
+    if (binStatus.ffmpegAvailable && binStatus.ffmpegPath) {
+      try {
+        task.statusText = '正在通过 FFmpeg 抓取并合成 HLS (.m3u8) 视频流...';
+        task.percent = 30;
+        this.emitProgress(task);
+        const headerLines = Object.entries(headers)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join('\r\n') + '\r\n';
+        await this.runSubprocess(binStatus.ffmpegPath, [
+          '-y',
+          '-headers',
+          headerLines,
+          '-i',
+          m3u8Url,
+          '-c',
+          'copy',
+          destPath,
+        ]);
+        return;
+      } catch {
+        // Fall through to native segment downloader if ffmpeg fails
+      }
+    }
+
+    task.statusText = '正在解析 HLS (.m3u8) 分片列表...';
+    this.emitProgress(task);
+    let playlistText = await this.fetchTextWithRedirects(m3u8Url, headers);
+    let basePlaylistUrl = m3u8Url;
+
+    // Handle master playlist (#EXT-X-STREAM-INF) by selecting the last/highest-bitrate variant
+    if (playlistText.includes('#EXT-X-STREAM-INF')) {
+      const lines = playlistText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const variantUrls = lines.filter((l) => !l.startsWith('#'));
+      if (variantUrls.length > 0) {
+        const chosenVariant = variantUrls[variantUrls.length - 1];
+        basePlaylistUrl = new URL(chosenVariant, m3u8Url).toString();
+        playlistText = await this.fetchTextWithRedirects(basePlaylistUrl, headers);
+      }
+    }
+
+    const segmentUrls = playlistText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('#'))
+      .map((seg) => new URL(seg, basePlaylistUrl).toString());
+
+    if (segmentUrls.length === 0) {
+      throw new Error('HLS (.m3u8) 列表未包含有效媒体分片');
+    }
+
+    const tmpCombined = `${destPath}.part`;
+    if (fs.existsSync(tmpCombined)) {
+      try { fs.unlinkSync(tmpCombined); } catch {}
+    }
+
+    for (let i = 0; i < segmentUrls.length; i++) {
+      const segTmp = `${destPath}.seg-${i}.tmp`;
+      try {
+        await this.downloadFileWithRedirects(segmentUrls[i], segTmp, headers);
+        const buf = fs.readFileSync(segTmp);
+        fs.appendFileSync(tmpCombined, buf);
+        task.percent = Math.min(99, Math.round(((i + 1) / segmentUrls.length) * 100));
+        task.statusText = `正在下载并合并 HLS 视频分片 (${i + 1}/${segmentUrls.length})...`;
+        this.emitProgress(task);
+      } finally {
+        if (fs.existsSync(segTmp)) {
+          try { fs.unlinkSync(segTmp); } catch {}
+        }
+      }
+    }
+
+    if (fs.existsSync(destPath)) {
+      fs.unlinkSync(destPath);
+    }
+    fs.renameSync(tmpCombined, destPath);
+  }
+
+  private fetchTextWithRedirects(
+    url: string,
+    headers: Record<string, string>,
+    redirectDepth: number = 0
+  ): Promise<string> {
+    if (redirectDepth > 6) {
+      return Promise.reject(new Error('重定向次数过多'));
+    }
+    return new Promise((resolve, reject) => {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(url);
+      } catch {
+        reject(new Error(`无效的媒体地址: ${url}`));
+        return;
+      }
+      const client = parsedUrl.protocol === 'https:' ? https : http;
+      const req = client.get(parsedUrl, { headers, timeout: 15000 }, (res) => {
+        const statusCode = res.statusCode || 0;
+        if ([301, 302, 303, 307, 308].includes(statusCode) && res.headers.location) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, parsedUrl).toString();
+          this.fetchTextWithRedirects(nextUrl, headers, redirectDepth + 1).then(resolve).catch(reject);
+          return;
+        }
+        if (statusCode < 200 || statusCode >= 300) {
+          res.resume();
+          reject(new Error(`HTTP 响应状态异常 (${statusCode})`));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
+        res.on('error', reject);
+      });
+      req.on('timeout', () => req.destroy(new Error('连接超时')));
+      req.on('error', reject);
+    });
   }
 
   private async tryFetchBilibiliProgressiveMp4(platform: PlatformId): Promise<string | null> {
@@ -1263,7 +1548,8 @@ export class MediaDownloader {
     sniffed: SniffedMediaInfo,
     safeTitle: string,
     mode: 'video' | 'audio',
-    binStatus: BinaryToolStatus
+    binStatus: BinaryToolStatus,
+    retriedWithoutFfmpeg: boolean = false
   ): Promise<MediaDownloadTask> {
     if (!binStatus.ytdlpPath) {
       throw new Error('未检测到本地 yt-dlp 可执行文件');
@@ -1360,12 +1646,41 @@ export class MediaDownloader {
         });
       });
 
+      let resolvedOutput = expectedOutputPath;
+      if (!fs.existsSync(resolvedOutput)) {
+        try {
+          const matchFile = fs
+            .readdirSync(this.downloadDir)
+            .find((f) => f.startsWith(`${safeTitle}.`) && !f.endsWith('.part') && !f.endsWith('.ytdl'));
+          if (matchFile) {
+            resolvedOutput = path.join(this.downloadDir, matchFile);
+          } else {
+            resolvedOutput = this.downloadDir;
+          }
+        } catch {
+          resolvedOutput = this.downloadDir;
+        }
+      }
+
       task.status = 'completed';
       task.percent = 100;
-      task.outputPath = fs.existsSync(expectedOutputPath) ? expectedOutputPath : this.downloadDir;
+      task.outputPath = resolvedOutput;
       task.statusText = mode === 'audio' ? '音频提取完成 (引擎 B)' : '高清无水印视频下载完成 (引擎 B)';
       this.emitProgress(task);
       return task;
+    } catch (err) {
+      // If yt-dlp failed while trying to invoke a corrupted ffmpeg binary, retry once without ffmpeg
+      if (binStatus.ffmpegAvailable && !retriedWithoutFfmpeg) {
+        return await this.executeYtdlpDownload(
+          task,
+          sniffed,
+          safeTitle,
+          mode,
+          { ...binStatus, ffmpegAvailable: false, ffmpegPath: null },
+          true
+        );
+      }
+      throw err;
     } finally {
       if (cookieFilePath && fs.existsSync(cookieFilePath)) {
         try {
