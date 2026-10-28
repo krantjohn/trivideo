@@ -125,6 +125,8 @@ const {
   classifyNetworkMediaUrl,
   formatNetscapeCookieFile,
   sanitizeFilename,
+  isSamePageContext,
+  resolveCanonicalItemUrl,
 } = require('../dist/main/media-downloader');
 
 class MockSessionManager {
@@ -660,5 +662,475 @@ test('UI Components Verification: TopNav trigger, DownloadModal 3 buttons, image
   assert.ok(appCode.includes('<DownloadProgressBar'), 'App.tsx must mount non-blocking DownloadProgressBar');
   assert.ok(appCode.includes('sniffRequestIdRef'), 'App.tsx must guard against mid-sniff pane switch race conditions');
 });
+
+test('Page Context & Canonical URL Resolution: Isolates search/profile/modal contexts and resolves single-video URLs', () => {
+  // 1. Strict context isolation between Douyin recommendation feed (/), search (/search/...), and profile (/user/self)
+  assert.equal(
+    isSamePageContext('https://www.douyin.com/', 'https://www.douyin.com/search/%E7%8C%AB%E5%92%AA'),
+    false,
+    'Douyin recommendation feed (/) must NOT match search results page'
+  );
+  assert.equal(
+    isSamePageContext('https://www.douyin.com/?recommend=1', 'https://www.douyin.com/user/self?showTab=like'),
+    false,
+    'Douyin recommendation feed must NOT match user profile liked videos page'
+  );
+  assert.equal(
+    isSamePageContext(
+      'https://www.douyin.com/user/self?modal_id=7411111111111111111&showTab=like',
+      'https://www.douyin.com/user/self?modal_id=7422222222222222222&showTab=like'
+    ),
+    false,
+    'Different modal_id values on user profile must NOT be treated as the same page context'
+  );
+  assert.equal(
+    isSamePageContext(
+      'https://www.douyin.com/search/cat?modal_id=7411111111111111111',
+      'https://www.douyin.com/search/cat?modal_id=7411111111111111111'
+    ),
+    true
+  );
+
+  // 2. Canonical single-item URL resolution for Engine B (yt-dlp) and metadata
+  assert.equal(
+    resolveCanonicalItemUrl('https://www.douyin.com/search/%E6%B5%8B%E8%AF%95?modal_id=7433333333333333333', 'douyin'),
+    'https://www.douyin.com/video/7433333333333333333'
+  );
+  assert.equal(
+    resolveCanonicalItemUrl('https://www.douyin.com/user/self?showTab=like', 'douyin', '7444444444444444444', true),
+    'https://www.douyin.com/note/7444444444444444444'
+  );
+  assert.equal(
+    resolveCanonicalItemUrl('https://www.kuaishou.com/brilliant', 'kuaishou', '3xabcdef123456'),
+    'https://www.kuaishou.com/short-video/3xabcdef123456'
+  );
+  assert.equal(
+    resolveCanonicalItemUrl('https://www.bilibili.com/list/ml123456?bvid=BV1xx411c7mD&p=2', 'bilibili'),
+    'https://www.bilibili.com/video/BV1xx411c7mD?p=2'
+  );
+});
+
+test('Douyin Search & Liked Videos: Ignores stale recommendation feed streams and extracts active search/liked video', async () => {
+  const tmpDir = getTempDir();
+  const storage = new StorageManager(path.join(tmpDir, 'storage.json'));
+  storage.updateSettings({ platformSetupCompleted: true });
+  const win = new MockBrowserWindow();
+  const sessionMgr = new MockSessionManager();
+  const pm = new PlatformManager(win, sessionMgr, storage);
+  const downloader = new MediaDownloader(win, pm, sessionMgr, {
+    binDir: path.join(tmpDir, 'bin'),
+    downloadDir: path.join(tmpDir, 'downloads'),
+    minManualIntervalMs: 5,
+  });
+
+  pm.switchPlatform('douyin');
+  const dyView = pm.getPlatformView('douyin');
+
+  // 1. User watches a recommendation video on https://www.douyin.com/
+  await dyView.webContents.loadURL('https://www.douyin.com/');
+  downloader.recordSniffedStream('douyin', {
+    url: 'https://v26-web.douyinvod.com/rec_old_video_stream.mp4?bytestart=0&byteend=512000',
+    kind: 'video',
+    contentType: 'video/mp4',
+    contentLength: 4500000,
+    timestamp: Date.now(),
+    pageUrl: 'https://www.douyin.com/',
+    isActivelyStreaming: true,
+    hitCount: 4,
+  });
+
+  // 2. User searches in Douyin search box -> navigates to /search/猫咪?modal_id=7488888888888888888
+  // Even if no new passive stream has been recorded for the search page yet, old recommendation stream MUST NOT leak!
+  await dyView.webContents.loadURL('https://www.douyin.com/search/%E7%8C%AB%E5%92%AA?modal_id=7488888888888888888');
+  dyView.webContents.mockDomResult = {
+    title: '搜索出来的小猫咪合集',
+    author: '萌宠博主',
+    videoUrl: 'https://aweme.snssdk.com/aweme/v1/play/?video_id=v0200fg10000searchcat&ratio=1080p&line=0',
+    activeMediaId: '7488888888888888888',
+    inactiveVideoUrls: ['https://v26-web.douyinvod.com/rec_old_video_stream.mp4'],
+    qualityLabel: '抖音高清无水印原片流',
+  };
+
+  const sniffedSearch = await downloader.sniffCurrentMedia();
+  assert.equal(sniffedSearch.title, '搜索出来的小猫咪合集');
+  assert.equal(sniffedSearch.pageUrl, 'https://www.douyin.com/video/7488888888888888888');
+  assert.ok(
+    sniffedSearch.videoUrl.includes('v0200fg10000searchcat'),
+    'Must lock onto the active search result video, never the old recommendation video'
+  );
+
+  // 3. Even if DOM extraction returns empty videoUrl (MSE blob) on /user/self?showTab=like,
+  // stale recommendation feed passive stream from '/' must NOT be used as fallback!
+  await dyView.webContents.loadURL('https://www.douyin.com/user/self?showTab=like');
+  dyView.webContents.mockDomResult = {
+    title: '我喜欢的作品_野生动物纪录片',
+    videoUrl: '',
+    activeMediaId: '7499999999999999999',
+    inactiveVideoUrls: ['https://v26-web.douyinvod.com/rec_old_video_stream.mp4'],
+  };
+
+  const sniffedLikedWithoutPassive = await downloader.sniffCurrentMedia();
+  assert.equal(
+    sniffedLikedWithoutPassive.videoUrl,
+    undefined,
+    'Must NOT leak recommendation feed stream into /user/self liked videos when MSE blob has no matching passive stream yet'
+  );
+  assert.equal(sniffedLikedWithoutPassive.pageUrl, 'https://www.douyin.com/video/7499999999999999999');
+});
+
+test('Kuaishou Unlogged-in (/brilliant) & CDN Recognition: Filters "精彩推荐" placeholder title and sniffs kwimgs/kwaicdn streams', async () => {
+  // 1. Verify kwimgs.com and kwaicdn.com CDN classification
+  assert.equal(
+    classifyNetworkMediaUrl(
+      'https://v2.kwaicdn.com/ksc2/abcd1234_hd.mp4?pkey=123',
+      'application/octet-stream',
+      3200000,
+      'kuaishou'
+    ),
+    'video',
+    'Kuaishou kwaicdn.com stream must be classified as video even with application/octet-stream'
+  );
+  assert.equal(
+    classifyNetworkMediaUrl(
+      'https://txmov2.a.kwimgs.com/upic/2026/10/28/19/BMjAyNjEwMjg.mp4',
+      'video/mp4',
+      2800000,
+      'kuaishou'
+    ),
+    'video',
+    'Kuaishou kwimgs.com stream must be classified as video'
+  );
+
+  // 2. Verify Kuaishou /brilliant unlogged-in sniffing with Apollo state / passive stream
+  const tmpDir = getTempDir();
+  const storage = new StorageManager(path.join(tmpDir, 'storage.json'));
+  storage.updateSettings({ platformSetupCompleted: true });
+  const win = new MockBrowserWindow();
+  const sessionMgr = new MockSessionManager();
+  const pm = new PlatformManager(win, sessionMgr, storage);
+  const downloader = new MediaDownloader(win, pm, sessionMgr, {
+    binDir: path.join(tmpDir, 'bin'),
+    downloadDir: path.join(tmpDir, 'downloads'),
+    minManualIntervalMs: 5,
+  });
+
+  pm.switchPlatform('kuaishou');
+  const ksView = pm.getPlatformView('kuaishou');
+  await ksView.webContents.loadURL('https://www.kuaishou.com/brilliant');
+  ksView.webContents.currentTitle = '快手 - 精彩推荐';
+
+  // Simulate DOM script extracting real caption & photoId from __APOLLO_STATE__ on /brilliant
+  ksView.webContents.mockDomResult = {
+    title: '街头手艺人制作糖画全过程',
+    author: '非遗传承人',
+    videoUrl: 'https://txmov2.a.kwimgs.com/upic/2026/10/28/sugar_art_hd.mp4',
+    activeMediaId: '3xSugarArt998877',
+    qualityLabel: '快手高清无水印原片流',
+  };
+
+  const sniffedKs = await downloader.sniffCurrentMedia();
+  assert.equal(sniffedKs.platform, 'kuaishou');
+  assert.equal(sniffedKs.title, '街头手艺人制作糖画全过程', 'Must use real video caption instead of "精彩推荐"');
+  assert.equal(sniffedKs.pageUrl, 'https://www.kuaishou.com/short-video/3xSugarArt998877');
+  assert.equal(sniffedKs.videoUrl, 'https://txmov2.a.kwimgs.com/upic/2026/10/28/sugar_art_hd.mp4');
+  assert.equal(sniffedKs.hasVideo, true);
+});
+
+test('Preloaded Next / Next-Next Video Exclusion: Active playing video beats single-chunk preloads and offscreen videos', async () => {
+  const tmpDir = getTempDir();
+  const storage = new StorageManager(path.join(tmpDir, 'storage.json'));
+  storage.updateSettings({ platformSetupCompleted: true });
+  const win = new MockBrowserWindow();
+  const sessionMgr = new MockSessionManager();
+  const pm = new PlatformManager(win, sessionMgr, storage);
+  const downloader = new MediaDownloader(win, pm, sessionMgr, {
+    binDir: path.join(tmpDir, 'bin'),
+    downloadDir: path.join(tmpDir, 'downloads'),
+    minManualIntervalMs: 5,
+  });
+
+  pm.switchPlatform('douyin');
+  const dyView = pm.getPlatformView('douyin');
+  await dyView.webContents.loadURL('https://www.douyin.com/');
+
+  const now = Date.now();
+  // Currently playing video (Video N) started 3 seconds ago and has streamed multiple chunks
+  downloader.recordSniffedStream('douyin', {
+    url: 'https://v26-web.douyinvod.com/current_playing_video_N.mp4',
+    kind: 'video',
+    contentType: 'video/mp4',
+    contentLength: 8500000,
+    timestamp: now - 3000,
+    pageUrl: 'https://www.douyin.com/',
+    isInitialPreloadSegment: false,
+    isActivelyStreaming: true,
+    hitCount: 5,
+  });
+
+  // Next video (Video N+1) preloaded 500ms ago (initial byte-range 0-512000 chunk, hitCount=1)
+  downloader.recordSniffedStream('douyin', {
+    url: 'https://v26-web.douyinvod.com/preloaded_next_video_N_plus_1.mp4',
+    kind: 'video',
+    contentType: 'video/mp4',
+    contentLength: 512000,
+    timestamp: now - 500,
+    pageUrl: 'https://www.douyin.com/',
+    isInitialPreloadSegment: true,
+    isActivelyStreaming: false,
+    hitCount: 1,
+  });
+
+  // Next-next video (Video N+2) preloaded 100ms ago (also in DOM offscreen inactiveVideoUrls)
+  downloader.recordSniffedStream('douyin', {
+    url: 'https://v26-web.douyinvod.com/preloaded_next_next_video_N_plus_2.mp4',
+    kind: 'video',
+    contentType: 'video/mp4',
+    contentLength: 512000,
+    timestamp: now - 100,
+    pageUrl: 'https://www.douyin.com/',
+    isInitialPreloadSegment: true,
+    isActivelyStreaming: false,
+    hitCount: 1,
+  });
+
+  // Suppose active video uses MSE blob: so domInfo.videoUrl is empty, and offscreen <video> holds N+2 URL
+  dyView.webContents.mockDomResult = {
+    title: '当前正在播放的视频N',
+    videoUrl: '',
+    inactiveVideoUrls: ['https://v26-web.douyinvod.com/preloaded_next_next_video_N_plus_2.mp4'],
+  };
+
+  const sniffed = await downloader.sniffCurrentMedia();
+  assert.equal(
+    sniffed.videoUrl,
+    'https://v26-web.douyinvod.com/current_playing_video_N.mp4',
+    'Must select the actively streaming current video N instead of newer preloaded N+1 or offscreen N+2'
+  );
+});
+
+test('Offscreen WebContentsView Bounds Preservation: Opening modal keeps viewport width/height intact for DOM sniffing', () => {
+  const tmpDir = getTempDir();
+  const storage = new StorageManager(path.join(tmpDir, 'storage.json'));
+  storage.updateSettings({ platformSetupCompleted: true });
+  const win = new MockBrowserWindow();
+  const sessionMgr = new MockSessionManager();
+  const pm = new PlatformManager(win, sessionMgr, storage);
+
+  pm.switchPlatform('douyin');
+  const dyView = pm.getPlatformView('douyin');
+  const visibleBounds = dyView.getBounds();
+  assert.ok(visibleBounds.width > 800 && visibleBounds.height > 500);
+
+  // When DownloadModal opens, setPlatformViewVisible(false) is called
+  pm.setPlatformViewVisible(false);
+  const hiddenBounds = dyView.getBounds();
+  assert.equal(
+    hiddenBounds.width,
+    visibleBounds.width,
+    'Hidden WebContentsView must preserve width so virtualized video swipers and getBoundingClientRect do not collapse to 0x0'
+  );
+  assert.equal(
+    hiddenBounds.height,
+    visibleBounds.height,
+    'Hidden WebContentsView must preserve height so virtualized video swipers and getBoundingClientRect do not collapse to 0x0'
+  );
+  assert.ok(hiddenBounds.x <= -5000 && hiddenBounds.y <= -5000, 'Hidden view must be positioned offscreen');
+
+  // Verify DOM extraction script contains React Fiber, Apollo State, and visRatio checks
+  const downloader = new MediaDownloader(win, pm, sessionMgr, {
+    binDir: path.join(tmpDir, 'bin'),
+    downloadDir: path.join(tmpDir, 'downloads'),
+    minManualIntervalMs: 5,
+  });
+  const dyScript = downloader.buildDomExtractionScript('douyin');
+  assert.ok(dyScript.includes('__reactFiber$'), 'Douyin DOM extraction script must inspect React Fiber for active aweme');
+  assert.ok(dyScript.includes('__APOLLO_STATE__'), 'Kuaishou DOM extraction script must inspect __APOLLO_STATE__');
+  assert.ok(dyScript.includes('inactiveVideoUrls'), 'DOM extraction script must collect inactive offscreen video URLs');
+});
+
+test('DOM Extraction Script Execution (VM Sandbox): Douyin React Fiber vs background feed & Kuaishou __APOLLO_STATE__ on /brilliant', async () => {
+  const vm = require('node:vm');
+  const tmpDir = getTempDir();
+  const storage = new StorageManager(path.join(tmpDir, 'storage.json'));
+  const win = new MockBrowserWindow();
+  const sessionMgr = new MockSessionManager();
+  const pm = new PlatformManager(win, sessionMgr, storage);
+  const downloader = new MediaDownloader(win, pm, sessionMgr, {
+    binDir: path.join(tmpDir, 'bin'),
+    downloadDir: path.join(tmpDir, 'downloads'),
+    minManualIntervalMs: 5,
+  });
+
+  // 1. Douyin Search Result Video with React Fiber while a paused background recommendation video exists in DOM
+  const bgRecVideo = {
+    paused: true,
+    ended: false,
+    readyState: 4,
+    currentTime: 12,
+    currentSrc: 'https://v26-web.douyinvod.com/bg_recommend_stale.mp4',
+    src: 'https://v26-web.douyinvod.com/bg_recommend_stale.mp4',
+    poster: '',
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 1200, bottom: 800, width: 1200, height: 800 }),
+    querySelectorAll: () => [],
+    closest: (sel) => (sel.includes('feed-active-video') ? { querySelector: () => null } : null),
+    contains: () => false,
+    parentElement: null,
+  };
+
+  const activeSearchContainer = {
+    __reactFiber$xyz: {
+      memoizedProps: {
+        awemeInfo: {
+          awemeId: '7455555555555555555',
+          desc: '搜索页正在播放的Python教程 #编程',
+          author: { nickname: '代码导师' },
+          video: {
+            playAddr: [{ src: 'https://v26-web.douyinvod.com/active_search_fiber_1080p.mp4' }],
+          },
+        },
+      },
+      return: null,
+    },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    contains: (el) => el === activeSearchVideo,
+    parentElement: null,
+  };
+
+  const activeSearchVideo = {
+    paused: false,
+    ended: false,
+    readyState: 4,
+    currentTime: 3.5,
+    currentSrc: 'blob:https://www.douyin.com/mse-active-blob',
+    src: 'blob:https://www.douyin.com/mse-active-blob',
+    poster: 'https://p3-pc-sign.douyinpic.com/cover_search.jpeg',
+    getBoundingClientRect: () => ({ left: 100, top: 80, right: 1100, bottom: 750, width: 1000, height: 670 }),
+    querySelectorAll: () => [],
+    closest: (sel) => (sel.includes('search-card-video') || sel.includes('detail-video') ? activeSearchContainer : null),
+    contains: (el) => el === activeSearchVideo,
+    parentElement: activeSearchContainer,
+  };
+
+  const offscreenPreloadVideo = {
+    paused: true,
+    ended: false,
+    readyState: 2,
+    currentTime: 0,
+    currentSrc: 'https://v26-web.douyinvod.com/offscreen_next_preload.mp4',
+    src: 'https://v26-web.douyinvod.com/offscreen_next_preload.mp4',
+    getBoundingClientRect: () => ({ left: 100, top: 850, right: 1100, bottom: 1520, width: 1000, height: 670 }),
+    querySelectorAll: () => [],
+    closest: () => null,
+    contains: () => false,
+    parentElement: null,
+  };
+
+  const dySandbox = {
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    },
+    location: {
+      href: 'https://www.douyin.com/search/python?modal_id=7455555555555555555',
+      pathname: '/search/python',
+      search: '?modal_id=7455555555555555555',
+      hostname: 'www.douyin.com',
+    },
+    document: {
+      title: 'python - 抖音搜索',
+      body: {},
+      documentElement: {},
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === 'video' ? [bgRecVideo, activeSearchVideo, offscreenPreloadVideo] : []),
+      elementFromPoint: () => activeSearchVideo,
+    },
+    URLSearchParams,
+  };
+  dySandbox.window.document = dySandbox.document;
+  dySandbox.window.location = dySandbox.location;
+
+  const dyDomResult = await vm.runInNewContext(downloader.buildDomExtractionScript('douyin'), dySandbox);
+  assert.equal(dyDomResult.title, '搜索页正在播放的Python教程 #编程');
+  assert.equal(dyDomResult.author, '代码导师');
+  assert.equal(dyDomResult.videoUrl, 'https://v26-web.douyinvod.com/active_search_fiber_1080p.mp4');
+  assert.equal(dyDomResult.canonicalUrl, 'https://www.douyin.com/video/7455555555555555555');
+  assert.ok(
+    dyDomResult.inactiveVideoUrls.includes('https://v26-web.douyinvod.com/bg_recommend_stale.mp4'),
+    'Paused background recommendation video must be recorded in inactiveVideoUrls'
+  );
+  assert.ok(
+    dyDomResult.inactiveVideoUrls.includes('https://v26-web.douyinvod.com/offscreen_next_preload.mp4'),
+    'Offscreen preloaded next video must be recorded in inactiveVideoUrls'
+  );
+
+  // 2. Kuaishou Unlogged-in (/brilliant) with window.__APOLLO_STATE__ and blob: video
+  const ksActiveVideo = {
+    paused: false,
+    ended: false,
+    readyState: 4,
+    currentTime: 2.1,
+    duration: 45.2,
+    currentSrc: 'blob:https://www.kuaishou.com/ks-mse-blob',
+    src: 'blob:https://www.kuaishou.com/ks-mse-blob',
+    poster: 'https://tx2.a.kwimgs.com/upic/2026/10/28/cover_ks_active_key.jpg',
+    getBoundingClientRect: () => ({ left: 80, top: 40, right: 1120, bottom: 760, width: 1040, height: 720 }),
+    querySelectorAll: () => [],
+    closest: () => null,
+    contains: () => true,
+    parentElement: null,
+  };
+
+  const ksSandbox = {
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+      __APOLLO_STATE__: {
+        defaultClient: {
+          'VisionVideoDetailPhoto:3xKsPhotoActive123': {
+            id: '3xKsPhotoActive123',
+            caption: '快手未登录精彩推荐真实视频标题',
+            coverUrl: 'https://tx2.a.kwimgs.com/upic/2026/10/28/cover_ks_active_key.jpg',
+            photoUrl: 'https://txmov2.a.kwimgs.com/upic/2026/10/28/ks_apollo_hd_stream.mp4',
+            duration: 45200,
+          },
+          'VisionVideoDetailPhoto:3xKsPhotoPreload999': {
+            id: '3xKsPhotoPreload999',
+            caption: '预加载的下一个快手视频',
+            coverUrl: 'https://tx2.a.kwimgs.com/upic/2026/10/28/other_cover.jpg',
+            photoUrl: 'https://txmov2.a.kwimgs.com/upic/2026/10/28/ks_preload_next.mp4',
+            duration: 12000,
+          },
+        },
+      },
+    },
+    location: {
+      href: 'https://www.kuaishou.com/brilliant',
+      pathname: '/brilliant',
+      search: '',
+      hostname: 'www.kuaishou.com',
+    },
+    document: {
+      title: '快手 - 精彩推荐',
+      body: {},
+      documentElement: {},
+      querySelector: () => null,
+      querySelectorAll: (sel) => (sel === 'video' ? [ksActiveVideo] : []),
+      elementFromPoint: () => ksActiveVideo,
+    },
+    URLSearchParams,
+  };
+  ksSandbox.window.document = ksSandbox.document;
+  ksSandbox.window.location = ksSandbox.location;
+
+  const ksDomResult = await vm.runInNewContext(downloader.buildDomExtractionScript('kuaishou'), ksSandbox);
+  assert.equal(ksDomResult.title, '快手未登录精彩推荐真实视频标题');
+  assert.equal(ksDomResult.videoUrl, 'https://txmov2.a.kwimgs.com/upic/2026/10/28/ks_apollo_hd_stream.mp4');
+  assert.equal(ksDomResult.canonicalUrl, 'https://www.kuaishou.com/short-video/3xKsPhotoActive123');
+});
+
+
 
 

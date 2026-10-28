@@ -33,6 +33,9 @@ export interface SniffedStreamRecord {
   contentLength: number;
   timestamp: number;
   pageUrl?: string;
+  hitCount?: number;
+  isInitialPreloadSegment?: boolean;
+  isActivelyStreaming?: boolean;
 }
 
 const DEFAULT_USER_AGENT =
@@ -129,11 +132,21 @@ export function normalizeWatermarkFreeVideoUrl(url: string, platform: PlatformId
     // Douyin playwm -> play redirect gives watermark-free original video stream
     cleaned = cleaned.replace('/aweme/v1/playwm/', '/aweme/v1/play/');
     cleaned = cleaned.replace(/([?&])watermark=1(&|$)/i, '$1watermark=0$2');
+    // Strip transient MSE byte-range query parameters if appended by player
+    cleaned = cleaned
+      .replace(/([?&])(bytestart|byteend)=\d+(&|$)/gi, '$1')
+      .replace(/[?&]+$/, '')
+      .replace(/\?&/, '?');
   } else if (platform === 'xiaohongshu') {
     // If raw originVideoKey is passed, build direct CDN URL
     if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
       return `https://sns-video-bd.xhscdn.com/${cleaned.replace(/^\/+/, '')}`;
     }
+  } else if (platform === 'kuaishou') {
+    cleaned = cleaned
+      .replace(/([?&])(bytestart|byteend)=\d+(&|$)/gi, '$1')
+      .replace(/[?&]+$/, '')
+      .replace(/\?&/, '?');
   }
 
   return cleaned;
@@ -174,12 +187,105 @@ export function normalizeHighResImageUrl(url: string, platform: PlatformId): str
     }
   } else if (platform === 'kuaishou') {
     // Strip Kuaishou thumbnail resize query parameters if present
-    if (cleaned.includes('yximgs.com/')) {
+    if (cleaned.includes('yximgs.com/') || cleaned.includes('kwimgs.com/')) {
       cleaned = cleaned.replace(/\?clientCacheKey=.*$/i, '');
     }
   }
 
   return cleaned;
+}
+
+/**
+ * Check if a passive network stream record belongs to the exact same page context (route & active modal/search query).
+ * Prevents old recommendation feed streams from contaminating search results, profile/liked modals, or other videos.
+ */
+export function isSamePageContext(recordPageUrl: string | undefined, currentUrl: string): boolean {
+  if (!recordPageUrl) return true; // Unit tests or records without pageUrl
+  if (recordPageUrl === currentUrl) return true;
+  try {
+    const u1 = new URL(recordPageUrl);
+    const u2 = new URL(currentUrl);
+    if (u1.origin !== u2.origin || u1.pathname !== u2.pathname) {
+      return false;
+    }
+    const idParams = ['modal_id', 'photoId', 'bvid', 'aid', 'p', 'v', 'noteId', 'searchKey', 'keyword', 'search_query'];
+    for (const param of idParams) {
+      const v1 = u1.searchParams.get(param);
+      const v2 = u2.searchParams.get(param);
+      if (v1 !== v2) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return recordPageUrl === currentUrl;
+  }
+}
+
+/**
+ * Resolve a canonical single-item URL for platforms where videos are played inside modals,
+ * search result overlays, user profile liked tabs, or feeds (e.g. ?modal_id=..., /brilliant, /list/ml...).
+ */
+export function resolveCanonicalItemUrl(
+  pageUrl: string,
+  platform: PlatformId,
+  activeMediaId?: string,
+  isImagePost?: boolean
+): string {
+  const cleanId = (activeMediaId || '').trim();
+  try {
+    const parsed = new URL(pageUrl);
+
+    if (platform === 'douyin') {
+      const modalId = cleanId || parsed.searchParams.get('modal_id') || '';
+      if (/^\d{10,25}$/.test(modalId)) {
+        return isImagePost
+          ? `https://www.douyin.com/note/${modalId}`
+          : `https://www.douyin.com/video/${modalId}`;
+      }
+    } else if (platform === 'kuaishou') {
+      const photoId =
+        cleanId ||
+        parsed.searchParams.get('photoId') ||
+        parsed.pathname.match(/\/(?:short-video|photo)\/([0-9a-zA-Z_-]+)/)?.[1] ||
+        '';
+      if (photoId && /^[0-9a-zA-Z_-]{6,40}$/.test(photoId)) {
+        return `https://www.kuaishou.com/short-video/${photoId}`;
+      }
+    } else if (platform === 'bilibili') {
+      const bvid =
+        cleanId ||
+        parsed.searchParams.get('bvid') ||
+        parsed.pathname.match(/\/video\/(BV[0-9a-zA-Z]+)/i)?.[1] ||
+        '';
+      if (bvid && /^BV[0-9a-zA-Z]+$/i.test(bvid)) {
+        const p = parsed.searchParams.get('p');
+        return p && /^\d+$/.test(p) && p !== '1'
+          ? `https://www.bilibili.com/video/${bvid}?p=${p}`
+          : `https://www.bilibili.com/video/${bvid}`;
+      }
+    } else if (platform === 'xiaohongshu') {
+      const noteId =
+        cleanId ||
+        parsed.pathname.match(/\/(?:explore|discovery\/item|search_result)\/([0-9a-fA-F]{24})/)?.[1] ||
+        '';
+      if (noteId && /^[0-9a-fA-F]{24}$/.test(noteId)) {
+        return `https://www.xiaohongshu.com/explore/${noteId}`;
+      }
+    } else if (platform === 'youtube') {
+      const videoId =
+        cleanId ||
+        parsed.searchParams.get('v') ||
+        parsed.pathname.match(/\/shorts\/([0-9a-zA-Z_-]{11})/)?.[1] ||
+        '';
+      if (videoId && /^[0-9a-zA-Z_-]{11}$/.test(videoId)) {
+        return `https://www.youtube.com/watch?v=${videoId}`;
+      }
+    }
+  } catch {
+    // ignore URL parse errors
+  }
+  return pageUrl;
 }
 
 /**
@@ -206,7 +312,8 @@ export function classifyNetworkMediaUrl(
     lowerUrl.includes('.xml') ||
     lowerUrl.includes('.js') ||
     lowerUrl.includes('.css') ||
-    lowerUrl.includes('.wasm')
+    lowerUrl.includes('.wasm') ||
+    lowerUrl.includes('.json')
   ) {
     return null;
   }
@@ -253,18 +360,34 @@ export function classifyNetworkMediaUrl(
     return 'audio';
   }
 
-  // 4. Direct Video streams
+  // 4. Direct Video streams (including Kuaishou kwimgs.com / kwaicdn.com / yximgs.com and Douyin CDNs)
+  const isKuaishouVideoCdn =
+    platform === 'kuaishou' &&
+    (lowerUrl.includes('kwimgs.com') ||
+      lowerUrl.includes('kwaicdn.com') ||
+      (lowerUrl.includes('yximgs.com') && (lowerUrl.includes('.mp4') || lowerUrl.includes('.m3u8') || lowerUrl.includes('/upic/')))) &&
+    ! /\.(jpg|jpeg|png|webp|avif|gif|svg)(\?|$)/i.test(lowerUrl) &&
+    !lowerType.startsWith('image/');
+
+  const isDouyinVideoCdn =
+    platform === 'douyin' &&
+    (lowerUrl.includes('douyinvod.com') ||
+      lowerUrl.includes('bytevcloudcdn.com') ||
+      lowerUrl.includes('zjcdn.com') ||
+      lowerUrl.includes('/aweme/v1/play') ||
+      lowerUrl.includes('tos-cn-v-')) &&
+    !lowerType.startsWith('image/');
+
   if (
     lowerType.startsWith('video/') ||
     lowerType.includes('mpegurl') ||
     /\.(mp4|flv|m3u8|webm)(\?|$)/i.test(lowerUrl) ||
-    lowerUrl.includes('douyinvod.com') ||
+    isDouyinVideoCdn ||
+    isKuaishouVideoCdn ||
     lowerUrl.includes('sns-video-bd.xhscdn.com') ||
     lowerUrl.includes('sns-video-al.xhscdn.com') ||
     lowerUrl.includes('sns-video-hw.xhscdn.com') ||
-    lowerUrl.includes('sns-video-qc.xhscdn.com') ||
-    lowerUrl.includes('/aweme/v1/play') ||
-    (platform === 'kuaishou' && lowerUrl.includes('yximgs.com') && lowerUrl.includes('.mp4'))
+    lowerUrl.includes('sns-video-qc.xhscdn.com')
   ) {
     if (contentLength > 0 && contentLength < 30 * 1024 && !lowerUrl.includes('.m3u8')) {
       return null;
@@ -286,7 +409,7 @@ export function classifyNetworkMediaUrl(
     if (platform === 'douyin' && lowerUrl.includes('douyinpic.com') && (lowerUrl.includes('aweme-images') || lowerUrl.includes('tos-cn-i-0813'))) {
       return 'image';
     }
-    if (platform === 'kuaishou' && lowerUrl.includes('yximgs.com') && lowerUrl.includes('atlas')) {
+    if (platform === 'kuaishou' && (lowerUrl.includes('yximgs.com') || lowerUrl.includes('kwimgs.com')) && lowerUrl.includes('atlas')) {
       return 'image';
     }
     if (platform === 'bilibili' && lowerUrl.includes('hdslb.com/bfs/') && (lowerUrl.includes('/new_dyn/') || lowerUrl.includes('/album/') || lowerUrl.includes('/opus/'))) {
@@ -399,11 +522,34 @@ export class MediaDownloader {
         const headers = details.responseHeaders || {};
         const ctRaw = headers['content-type'] || headers['Content-Type'] || [];
         const clRaw = headers['content-length'] || headers['Content-Length'] || [];
+        const crRaw = headers['content-range'] || headers['Content-Range'] || [];
         const contentType = Array.isArray(ctRaw) ? ctRaw[0] || '' : String(ctRaw || '');
         const contentLength = parseInt(Array.isArray(clRaw) ? clRaw[0] || '0' : String(clRaw || '0'), 10) || 0;
+        const contentRange = Array.isArray(crRaw) ? crRaw[0] || '' : String(crRaw || '');
 
         const kind = classifyNetworkMediaUrl(url, contentType, contentLength, platform);
         if (!kind) return;
+
+        // Detect whether this HTTP response is a single initial preload chunk (bytes 0-end/total where chunk << total)
+        // vs an actively playing stream (full response, or subsequent byte-range chunk start > 0)
+        let isInitialPreloadSegment = false;
+        let isActivelyStreaming = false;
+        const crMatch = contentRange.match(/bytes\s+(\d+)-(\d+)\/(\d+|\*)/i);
+        if (crMatch) {
+          const startByte = parseInt(crMatch[1], 10) || 0;
+          const endByte = parseInt(crMatch[2], 10) || 0;
+          const totalBytes = crMatch[3] !== '*' ? parseInt(crMatch[3], 10) || 0 : 0;
+          const chunkLen = endByte - startByte + 1;
+          if (startByte > 0) {
+            // Subsequent playback chunk -> user is actively watching this stream!
+            isActivelyStreaming = true;
+          } else if (totalBytes > 0 && chunkLen < totalBytes * 0.55 && chunkLen <= 1.6 * 1024 * 1024) {
+            // Small initial range (0-xxx) of a much larger video -> likely preloader fetching header of next video
+            isInitialPreloadSegment = true;
+          }
+        } else if (/[?&](?:bytestart|range)=0[-&]/i.test(url) && contentLength > 0 && contentLength <= 1.2 * 1024 * 1024) {
+          isInitialPreloadSegment = true;
+        }
 
         let currentPageUrl: string | undefined;
         try {
@@ -422,6 +568,8 @@ export class MediaDownloader {
           contentLength,
           timestamp: Date.now(),
           pageUrl: currentPageUrl,
+          isInitialPreloadSegment,
+          isActivelyStreaming,
         });
       } catch {
         // Passive listener must never throw
@@ -435,10 +583,20 @@ export class MediaDownloader {
       list = [];
       this.sniffedStreams.set(platform, list);
     }
-    // Deduplicate by URL
-    const existingIdx = list.findIndex((item) => item.url === record.url);
+    const baseKey = record.url.split('?')[0];
+    const existingIdx = list.findIndex((item) => item.url === record.url || item.url.split('?')[0] === baseKey);
     if (existingIdx !== -1) {
+      const prev = list[existingIdx];
+      const nextHitCount = (prev.hitCount || 1) + 1;
+      record.hitCount = nextHitCount;
+      // If a stream is requested multiple times (e.g. chunk 1 + chunk 2), it is actively playing, not just preloaded!
+      if (nextHitCount >= 2 || prev.isActivelyStreaming) {
+        record.isActivelyStreaming = true;
+        record.isInitialPreloadSegment = false;
+      }
       list.splice(existingIdx, 1);
+    } else {
+      record.hitCount = record.hitCount || 1;
     }
     list.unshift(record);
     // Keep bounded ring buffer of 40 items max
@@ -606,7 +764,8 @@ export class MediaDownloader {
     const passiveList = this.getSniffedStreams(platform);
 
     if (!view || view.webContents.isDestroyed()) {
-      const latestPassiveVideo = passiveList.find((r) => r.kind === 'video')?.url;
+      const latestPassiveVideo = passiveList.find((r) => r.kind === 'video' && !r.isInitialPreloadSegment)?.url ||
+        passiveList.find((r) => r.kind === 'video')?.url;
       const latestPassiveAudio = passiveList.find((r) => r.kind === 'audio')?.url;
       const passiveImages = passiveList.filter((r) => r.kind === 'image').map((r) => r.url);
       return {
@@ -629,15 +788,8 @@ export class MediaDownloader {
     }
 
     const wc = view.webContents;
-    const pageUrl = wc.getURL() || config.homeUrl;
+    const rawPageUrl = wc.getURL() || config.homeUrl;
     const pageTitle = wc.getTitle() || config.name;
-
-    // Prefer passive network records captured on the current pageUrl to avoid cross-post contamination
-    const pageMatchedPassive = passiveList.filter((r) => !r.pageUrl || r.pageUrl === pageUrl);
-    const effectivePassive = pageMatchedPassive.length > 0 ? pageMatchedPassive : passiveList;
-    const latestPassiveVideo = effectivePassive.find((r) => r.kind === 'video')?.url;
-    const latestPassiveAudio = effectivePassive.find((r) => r.kind === 'audio')?.url;
-    const passiveImages = effectivePassive.filter((r) => r.kind === 'image').map((r) => r.url);
 
     let domInfo: {
       title?: string;
@@ -649,17 +801,62 @@ export class MediaDownloader {
       imageUrls?: string[];
       isImagePost?: boolean;
       qualityLabel?: string;
+      canonicalUrl?: string;
+      activeMediaId?: string;
+      activeMediaHints?: string[];
+      inactiveVideoUrls?: string[];
     } = {};
 
     try {
       const execPromise = Promise.resolve(wc.executeJavaScript(this.buildDomExtractionScript(platform)));
-      const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500));
+      const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000));
       domInfo = (await Promise.race([execPromise, timeoutPromise])) || {};
     } catch {
       domInfo = {};
     }
 
-    // If current DOM explicitly identifies an image post without video, do not attach stale passive video URLs
+    // Build set of offscreen/preloaded next/next-next video URLs to exclude from passive network streams
+    const stripQuery = (u: string) => (u || '').split('?')[0];
+    const inactiveNormalizedSet = new Set<string>();
+    const inactiveBaseSet = new Set<string>();
+    for (const rawInactive of domInfo.inactiveVideoUrls || []) {
+      const norm = normalizeWatermarkFreeVideoUrl(rawInactive, platform);
+      if (norm) {
+        inactiveNormalizedSet.add(norm);
+        inactiveBaseSet.add(stripQuery(norm));
+      }
+    }
+
+    // Strictly filter passive network records to the current page context (never fall back to old route/search/modal streams!)
+    const pageMatchedPassive = passiveList.filter((r) => {
+      if (!isSamePageContext(r.pageUrl, rawPageUrl)) return false;
+      if (r.kind === 'video') {
+        if (inactiveNormalizedSet.has(r.url) || inactiveBaseSet.has(stripQuery(r.url))) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const passiveVideos = pageMatchedPassive.filter((r) => r.kind === 'video');
+    const hints = (domInfo.activeMediaHints || []).filter((h) => h && h.length >= 6);
+
+    // 1. Prefer passive stream matching active media hints (e.g. photoId, awemeId, cover hash)
+    // 2. Next prefer actively streaming / full responses over single initial preload segments (0-xxx byte range)
+    // 3. Finally fall back to first matched video on the current page context
+    const hintedPassiveVideo =
+      hints.length > 0
+        ? passiveVideos.find((r) => hints.some((h) => r.url.includes(h)))?.url
+        : undefined;
+    const activeNonPreloadVideo =
+      passiveVideos.find((r) => r.isActivelyStreaming && !r.isInitialPreloadSegment)?.url ||
+      passiveVideos.find((r) => !r.isInitialPreloadSegment)?.url;
+    const latestPassiveVideo = hintedPassiveVideo || activeNonPreloadVideo || passiveVideos[0]?.url;
+
+    const latestPassiveAudio = pageMatchedPassive.find((r) => r.kind === 'audio')?.url;
+    const passiveImages = pageMatchedPassive.filter((r) => r.kind === 'image').map((r) => r.url);
+
+    // If current DOM explicitly identifies an image post without video, do not attach passive video URLs
     const rawVideoUrl = domInfo.videoUrl || (domInfo.isImagePost ? '' : latestPassiveVideo || '');
     const videoUrl = rawVideoUrl ? normalizeWatermarkFreeVideoUrl(rawVideoUrl, platform) : undefined;
     const audioUrl = domInfo.audioUrl || (domInfo.isImagePost ? undefined : latestPassiveAudio) || undefined;
@@ -683,6 +880,10 @@ export class MediaDownloader {
       (combinedImages.length > 0 && !videoUrl && ['xiaohongshu', 'douyin', 'kuaishou', 'bilibili'].includes(platform))
     );
 
+    const effectivePageUrl =
+      domInfo.canonicalUrl ||
+      resolveCanonicalItemUrl(rawPageUrl, platform, domInfo.activeMediaId, isImagePost);
+
     const hasVideo = Boolean(videoUrl) || (!isImagePost && ['bilibili', 'youtube', 'douyin', 'kuaishou', 'xiaohongshu'].includes(platform));
     const hasAudio = Boolean(audioUrl || videoUrl || hasVideo);
     const hasImages = combinedImages.length > 0 || Boolean(domInfo.coverUrl);
@@ -695,14 +896,15 @@ export class MediaDownloader {
     }
 
     const cleanTitle = (domInfo.title || pageTitle || `${config.name}作品`)
-      .replace(/\s*[-_|]\s*(哔哩哔哩|bilibili|抖音|小红书|YouTube|快手).*$/i, '')
-      .trim() || `${config.name}作品`;
+      .replace(/\s*[-_|]\s*(哔哩哔哩|bilibili|抖音搜索|抖音|小红书|YouTube|快手).*$/i, '')
+      .replace(/^(快手\s*[-_|]\s*)?精彩推荐$/i, '')
+      .trim() || (domInfo.author ? `${domInfo.author}的${config.name}作品` : `${config.name}作品`);
 
     return {
       platform,
       paneId: resolved.paneId,
       paneLabel,
-      pageUrl,
+      pageUrl: effectivePageUrl,
       title: cleanTitle,
       author: domInfo.author || undefined,
       coverUrl: domInfo.coverUrl ? normalizeHighResImageUrl(domInfo.coverUrl, platform) : undefined,
@@ -728,6 +930,12 @@ export class MediaDownloader {
 
   /**
    * Build the single-execution read-only DOM & state script for Engine A.
+   * Deeply inspects:
+   * - Active visible & uncovered <video> element (filtering out offscreen preloaded next/next-next slides & background feeds covered by search/profile modals)
+   * - React Fiber (__reactFiber$*, __reactProps$*) on Douyin (recommend, search results, search modal, profile posts/liked/favorites)
+   * - Vue 2/3 (__vue__, __vueParentComponent) & Apollo GraphQL (__APOLLO_STATE__) on Kuaishou (including unlogged-in 精彩推荐 /brilliant, search, profile/liked)
+   * - Vue 3 & __INITIAL_STATE__.note.noteDetailMap on Xiaohongshu (explore, search modal, profile/liked modal)
+   * - Live Bilibili playurl / view API on Bilibili (handling SPA navigation and Favorites/Liked playlists /list/...)
    */
   private buildDomExtractionScript(platform: PlatformId): string {
     return `
@@ -744,47 +952,227 @@ export class MediaDownloader {
             imageUrls: [],
             isImagePost: false,
             qualityLabel: '',
+            canonicalUrl: '',
+            activeMediaId: '',
+            activeMediaHints: [],
+            inactiveVideoUrls: [],
           };
 
-          // Generic metadata
+          const toHttpUrl = (u) => {
+            if (!u || typeof u !== 'string') return '';
+            const s = u.trim();
+            if (s.startsWith('https://') || s.startsWith('http://')) return s;
+            if (s.startsWith('//')) return 'https:' + s;
+            return '';
+          };
+
+          const addInactiveUrl = (u) => {
+            const clean = toHttpUrl(u);
+            if (clean && !result.inactiveVideoUrls.includes(clean)) {
+              result.inactiveVideoUrls.push(clean);
+            }
+          };
+
+          const addMediaHint = (h) => {
+            if (h && typeof h === 'string' && h.trim().length >= 6 && !result.activeMediaHints.includes(h.trim())) {
+              result.activeMediaHints.push(h.trim());
+            }
+          };
+
+          const extractUrlFileKey = (u) => {
+            if (!u || typeof u !== 'string') return '';
+            try {
+              const noQuery = u.split('?')[0];
+              const parts = noQuery.split('/').filter(Boolean);
+              const last = parts[parts.length - 1] || '';
+              const stem = last.replace(/\\.[a-zA-Z0-9]+$/, '').replace(/_[a-zA-Z0-9]{1,3}$/, '');
+              return stem.length >= 8 ? stem : '';
+            } catch {
+              return '';
+            }
+          };
+
+          // Generic metadata (avoid generic Kuaishou '精彩推荐' polluting title)
+          const isGenericPageTitle = (t) => {
+            if (!t || typeof t !== 'string') return true;
+            const cleaned = t
+              .replace(/\\s*[-_|]\\s*(哔哩哔哩|bilibili|抖音搜索|抖音|小红书|YouTube|快手).*$/i, '')
+              .replace(/^(快手|抖音|小红书)\\s*[-_|]?\\s*/i, '')
+              .trim();
+            return !cleaned || /^(精彩推荐|发现|首页|推荐|热门|短视频|搜索|抖音|快手|小红书|哔哩哔哩)$/i.test(cleaned);
+          };
+
           const ogTitle = document.querySelector('meta[property="og:title"]')?.getAttribute('content');
-          if (ogTitle) result.title = ogTitle;
+          if (ogTitle && !isGenericPageTitle(ogTitle)) {
+            result.title = ogTitle;
+          } else if (isGenericPageTitle(result.title)) {
+            result.title = '';
+          }
           const ogImg = document.querySelector('meta[property="og:image"]')?.getAttribute('content');
           if (ogImg) result.coverUrl = ogImg;
 
           const getDirectHttpSrc = (v) => {
             if (!v) return '';
-            const sources = Array.from(v.querySelectorAll('source')).map(s => s.src).filter(Boolean);
-            return sources.find(s => s.startsWith('http')) ||
-              ((v.currentSrc && v.currentSrc.startsWith('http')) ? v.currentSrc : '') ||
-              ((v.src && v.src.startsWith('http')) ? v.src : '');
+            const sources = typeof v.querySelectorAll === 'function'
+              ? Array.from(v.querySelectorAll('source'))
+                  .map(s => toHttpUrl(s.src || (typeof s.getAttribute === 'function' ? s.getAttribute('src') : '') || ''))
+                  .filter(Boolean)
+              : [];
+            if (sources.length > 0) {
+              // Prefer Douyin play / douyinvod or Kuaishou kwimgs/kwaicdn URLs
+              const preferred = sources.find(s =>
+                s.includes('douyinvod.com') ||
+                s.includes('/aweme/v1/play') ||
+                s.includes('kwimgs.com') ||
+                s.includes('kwaicdn.com') ||
+                s.includes('xhscdn.com')
+              );
+              return preferred || sources[sources.length - 1];
+            }
+            const cur = toHttpUrl(v.currentSrc || '');
+            if (cur) return cur;
+            const rawSrc = toHttpUrl(v.src || (typeof v.getAttribute === 'function' ? v.getAttribute('src') : '') || '');
+            return rawSrc;
           };
 
-          // Helper to find the active / largest visible <video> element on page
+          const isElementVisible = (el) => {
+            if (!el || typeof el.getBoundingClientRect !== 'function') return false;
+            const rect = el.getBoundingClientRect();
+            if (rect.width < 50 || rect.height < 50) return false;
+            if (typeof window.getComputedStyle !== 'function') return true;
+            let cur = el;
+            let depth = 0;
+            while (cur && cur !== document.body && cur !== document.documentElement && depth < 15) {
+              try {
+                const style = window.getComputedStyle(cur);
+                if (
+                  style.display === 'none' ||
+                  style.visibility === 'hidden' ||
+                  parseFloat(style.opacity || '1') < 0.05
+                ) {
+                  return false;
+                }
+              } catch {}
+              cur = cur.parentElement;
+              depth++;
+            }
+            return true;
+          };
+
+          // URL-level active media IDs (e.g. ?modal_id=... on Douyin search/liked, ?photoId=... on Kuaishou, ?bvid=... on Bilibili)
+          let urlTargetId = '';
+          try {
+            const sp = new URLSearchParams(location.search || '');
+            urlTargetId =
+              sp.get('modal_id') ||
+              sp.get('photoId') ||
+              sp.get('bvid') ||
+              sp.get('v') ||
+              location.pathname.match(/\\/(?:video|note|short-video|explore)\\/([0-9a-zA-Z_-]{6,32})/)?.[1] ||
+              '';
+          } catch {}
+          if (urlTargetId) {
+            result.activeMediaId = urlTargetId;
+            addMediaHint(urlTargetId);
+          }
+
+          // Helper to find the active / visible / uncovered <video> element and collect offscreen preloaded videos
           const findBestVideoElement = () => {
             const videos = Array.from(document.querySelectorAll('video'));
             if (videos.length === 0) return null;
-            let best = null;
-            let bestScore = -1;
+
+            const vw = window.innerWidth || 0;
+            const vh = window.innerHeight || 0;
+            const hasViewport = vw > 100 && vh > 100;
+
+            const candidates = [];
+
             for (const v of videos) {
-              const rect = v.getBoundingClientRect();
-              const inViewport = window.innerHeight > 0 && window.innerWidth > 0 &&
-                rect.bottom > 0 && rect.top < window.innerHeight && rect.width > 100 && rect.height > 100;
-              let score = 0;
-              if (v.closest && v.closest('[data-e2e="feed-active-video"], .swiper-slide-active, .active-video')) {
-                score += 2000;
+              const vDirectSrc = getDirectHttpSrc(v);
+              if (!isElementVisible(v)) {
+                if (vDirectSrc) addInactiveUrl(vDirectSrc);
+                continue;
               }
-              if (!v.paused && v.readyState >= 2) score += 1000;
-              if (v.currentTime > 0 && v.readyState >= 1) score += 400;
-              if (inViewport) score += 500 + (rect.width * rect.height) / 1000;
-              const directSrc = getDirectHttpSrc(v);
-              if (directSrc) score += 300;
-              if (score > bestScore) {
-                bestScore = score;
-                best = v;
+
+              // Skip explicitly inactive swiper slides (next/prev preloaded slides)
+              if (v.closest && v.closest('.swiper-slide-next, .swiper-slide-prev')) {
+                if (vDirectSrc) addInactiveUrl(vDirectSrc);
+                continue;
+              }
+
+              // On Douyin vertical feeds, if inside a feed-video slide that is NOT feed-active-video while a sibling feed-active-video exists
+              if (platform === 'douyin' && v.closest) {
+                const feedSlide = v.closest('[data-e2e="feed-video"]');
+                const activeSlide = v.closest('[data-e2e="feed-active-video"]');
+                if (feedSlide && !activeSlide && feedSlide.parentElement?.querySelector('[data-e2e="feed-active-video"]')) {
+                  if (vDirectSrc) addInactiveUrl(vDirectSrc);
+                  continue;
+                }
+              }
+
+              const rect = v.getBoundingClientRect();
+              let visRatio = 1;
+              let visArea = rect.width * rect.height;
+
+              if (hasViewport) {
+                const visLeft = Math.max(0, rect.left);
+                const visRight = Math.min(vw, rect.right);
+                const visTop = Math.max(0, rect.top);
+                const visBottom = Math.min(vh, rect.bottom);
+                const visW = Math.max(0, visRight - visLeft);
+                const visH = Math.max(0, visBottom - visTop);
+                visArea = visW * visH;
+                visRatio = visArea / Math.max(1, rect.width * rect.height);
+
+                // Disqualify offscreen preloaded next/previous videos (< 30% visible in viewport)
+                if (visRatio < 0.30 || visW < 60 || visH < 60) {
+                  if (vDirectSrc) addInactiveUrl(vDirectSrc);
+                  continue;
+                }
+              }
+
+              // Check if this video is in the top-most uncovered layer (e.g. search modal / profile liked modal on top of background feed)
+              let isUncovered = true;
+              if (hasViewport && typeof document.elementFromPoint === 'function') {
+                try {
+                  const cx = Math.min(vw - 10, Math.max(10, Math.round(Math.max(0, rect.left) + Math.min(vw, rect.right)) / 2));
+                  const cy = Math.min(vh - 10, Math.max(10, Math.round(Math.max(0, rect.top) + Math.min(vh, rect.bottom)) / 2));
+                  const hitEl = document.elementFromPoint(cx, cy);
+                  if (hitEl) {
+                    const container =
+                      (v.closest &&
+                        v.closest(
+                          '[data-e2e="feed-active-video"], [data-e2e="detail-video"], [data-e2e="search-card-video"], .modal-video-container, .xgplayer, .kwai-player-container, .bpx-player-container, .player-container, .swiper-slide, .video-card, .feed-item, #noteContainer'
+                        )) ||
+                      v.parentElement?.parentElement ||
+                      v.parentElement;
+                    if (container && !container.contains(hitEl) && !v.contains(hitEl)) {
+                      isUncovered = false;
+                    }
+                  }
+                } catch {}
+              }
+
+              let score = 0;
+              if (!v.paused && !v.ended && v.readyState >= 1) score += 6000;
+              if (isUncovered) score += 4000;
+              if (v.closest && v.closest('[data-e2e="detail-video"], .modal-video-container')) score += 2500;
+              if (v.closest && v.closest('[data-e2e="feed-active-video"], .swiper-slide-active, .active-video')) score += 1500;
+              if (v.currentTime > 0 && v.readyState >= 1) score += 800;
+              score += Math.round(visRatio * 600) + Math.min(500, Math.round(visArea / 1500));
+
+              candidates.push({ v, score, vDirectSrc });
+            }
+
+            if (candidates.length === 0) return null;
+            candidates.sort((a, b) => b.score - a.score);
+            const winner = candidates[0].v;
+            for (let i = 1; i < candidates.length; i++) {
+              if (candidates[i].vDirectSrc && candidates[i].vDirectSrc !== candidates[0].vDirectSrc) {
+                addInactiveUrl(candidates[i].vDirectSrc);
               }
             }
-            return best || videos[0];
+            return winner;
           };
 
           const bestVideo = findBestVideoElement();
@@ -792,29 +1180,130 @@ export class MediaDownloader {
             const directSrc = getDirectHttpSrc(bestVideo);
             if (directSrc) {
               result.videoUrl = directSrc;
+              addMediaHint(extractUrlFileKey(directSrc));
             }
-            if (!result.coverUrl && bestVideo.poster) {
-              result.coverUrl = bestVideo.poster;
+            if (bestVideo.poster) {
+              if (!result.coverUrl) result.coverUrl = bestVideo.poster;
+              addMediaHint(extractUrlFileKey(bestVideo.poster));
             }
           }
+
+          // Helper to walk React Fiber / Props on a DOM element & its ancestors
+          const walkReactFibers = (startEl, visitor, maxLevels = 35) => {
+            if (!startEl) return;
+            let domCur = startEl;
+            let domDepth = 0;
+            const visitedFibers = new Set();
+
+            while (domCur && domDepth < 10) {
+              const keys = Object.keys(domCur);
+              for (const k of keys) {
+                if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
+                  let fiber = domCur[k];
+                  let fDepth = 0;
+                  while (fiber && fDepth < maxLevels && !visitedFibers.has(fiber)) {
+                    visitedFibers.add(fiber);
+                    if (fiber.memoizedProps && visitor(fiber.memoizedProps) === true) return;
+                    if (fiber.pendingProps && visitor(fiber.pendingProps) === true) return;
+                    let st = fiber.memoizedState;
+                    let sDepth = 0;
+                    while (st && sDepth < 8) {
+                      const val = st.memoizedState ?? st.baseState ?? st;
+                      if (val && typeof val === 'object' && visitor(val) === true) return;
+                      st = st.next;
+                      sDepth++;
+                    }
+                    fiber = fiber.return;
+                    fDepth++;
+                  }
+                } else if (k.startsWith('__reactProps$')) {
+                  const props = domCur[k];
+                  if (props && visitor(props) === true) return;
+                }
+              }
+              domCur = domCur.parentElement;
+              domDepth++;
+            }
+          };
+
+          // Helper to walk Vue 2 / Vue 3 component instances on a DOM element & its ancestors
+          const walkVueComponents = (startEl, visitor, maxLevels = 18) => {
+            if (!startEl) return;
+            let cur = startEl;
+            let depth = 0;
+            while (cur && depth < maxLevels) {
+              try {
+                if (cur.__vue__) {
+                  const v2 = cur.__vue__;
+                  if (visitor(v2.$props || v2) === true) return;
+                  if (v2.$data && visitor(v2.$data) === true) return;
+                  if (visitor(v2) === true) return;
+                }
+                if (cur.__vueParentComponent) {
+                  let comp = cur.__vueParentComponent;
+                  let cDepth = 0;
+                  while (comp && cDepth < 12) {
+                    if (comp.props && visitor(comp.props) === true) return;
+                    if (comp.setupState && visitor(comp.setupState) === true) return;
+                    if (comp.data && visitor(comp.data) === true) return;
+                    if (comp.ctx && visitor(comp.ctx) === true) return;
+                    comp = comp.parent;
+                    cDepth++;
+                  }
+                }
+                if (cur._vnode?.component) {
+                  const c = cur._vnode.component;
+                  if (c.props && visitor(c.props) === true) return;
+                  if (c.setupState && visitor(c.setupState) === true) return;
+                }
+              } catch {}
+              cur = cur.parentElement;
+              depth++;
+            }
+          };
 
           // Platform-specific deep state inspection
           if (platform === 'bilibili') {
             const playinfo = window.__playinfo__;
             const initState = window.__INITIAL_STATE__;
-            const domTitle = document.querySelector('h1.video-title, .video-title')?.textContent?.trim();
-            if (initState?.videoData?.title) {
+            const sp = new URLSearchParams(location.search || '');
+            const currentP = parseInt(sp.get('p') || '1', 10) || 1;
+            const urlBvid =
+              sp.get('bvid') ||
+              location.pathname.match(/\\/video\\/(BV[0-9a-zA-Z]+)/i)?.[1] ||
+              initState?.bvid ||
+              initState?.videoData?.bvid ||
+              '';
+            if (urlBvid) {
+              result.activeMediaId = urlBvid;
+              addMediaHint(urlBvid);
+              result.canonicalUrl = currentP > 1
+                ? 'https://www.bilibili.com/video/' + urlBvid + '?p=' + currentP
+                : 'https://www.bilibili.com/video/' + urlBvid;
+            }
+
+            const domTitle = document.querySelector('h1.video-title, .video-title, .bili-video-card__info--tit')?.textContent?.trim();
+            const isStateMatchingUrl = !urlBvid || initState?.bvid === urlBvid || initState?.videoData?.bvid === urlBvid;
+
+            if (isStateMatchingUrl && initState?.videoData?.title) {
               result.title = initState.videoData.title;
             } else if (domTitle) {
               result.title = domTitle;
             }
-            if (initState?.videoData?.owner?.name) {
+            if (isStateMatchingUrl && initState?.videoData?.owner?.name) {
               result.author = initState.videoData.owner.name;
             }
-            if (initState?.videoData?.pic) {
+            if (isStateMatchingUrl && initState?.videoData?.pic) {
               result.coverUrl = initState.videoData.pic;
             }
-            if (playinfo?.data?.dash) {
+
+            let activeCid =
+              isStateMatchingUrl
+                ? (initState?.videoData?.pages?.[currentP - 1]?.cid || initState?.cid || initState?.videoData?.cid)
+                : null;
+
+            // Use window.__playinfo__ only when it matches the current video page (not stale after SPA navigation)
+            if (isStateMatchingUrl && currentP === 1 && playinfo?.data?.dash) {
               const videos = playinfo.data.dash.video || [];
               const audios = playinfo.data.dash.audio || [];
               if (videos.length > 0) {
@@ -826,9 +1315,42 @@ export class MediaDownloader {
                 const sortedA = [...audios].sort((a, b) => (b.id || 0) - (a.id || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
                 result.audioUrl = sortedA[0].baseUrl || sortedA[0].base_url || '';
               }
-            } else if (playinfo?.data?.durl?.length > 0) {
+            } else if (isStateMatchingUrl && currentP === 1 && playinfo?.data?.durl?.length > 0) {
               result.videoUrl = playinfo.data.durl[0].url || result.videoUrl;
               result.qualityLabel = 'B站 MP4 直链流';
+            }
+
+            // Live Bilibili API fallback for SPA navigation, multi-part (?p=), Favorites/Liked playlists (/list/ml...), or search playback
+            if (urlBvid && (!result.videoUrl || !isStateMatchingUrl)) {
+              try {
+                if (!activeCid || !isStateMatchingUrl) {
+                  const viewResp = await fetch(
+                    'https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(urlBvid),
+                    { credentials: 'include' }
+                  );
+                  const viewJson = await viewResp.json();
+                  const vData = viewJson?.data;
+                  if (vData) {
+                    if (vData.title) result.title = vData.title;
+                    if (vData.owner?.name) result.author = vData.owner.name;
+                    if (vData.pic) result.coverUrl = vData.pic;
+                    activeCid = vData.pages?.[currentP - 1]?.cid || vData.cid || activeCid;
+                  }
+                }
+                if (activeCid) {
+                  const playResp = await fetch(
+                    'https://api.bilibili.com/x/player/playurl?bvid=' + encodeURIComponent(urlBvid) +
+                    '&cid=' + encodeURIComponent(activeCid) + '&qn=80&fnval=1&platform=html5&high_quality=1',
+                    { credentials: 'include' }
+                  );
+                  const playJson = await playResp.json();
+                  const durl = playJson?.data?.durl?.[0]?.url;
+                  if (durl) {
+                    result.videoUrl = durl;
+                    result.qualityLabel = 'B站高清 MP4 直链流';
+                  }
+                }
+              } catch {}
             }
 
             // Bilibili Dynamic / Opus 图文提取
@@ -844,18 +1366,68 @@ export class MediaDownloader {
               }
             }
           } else if (platform === 'xiaohongshu') {
+            const modalRoot = document.querySelector('#noteContainer, .note-detail-mask, .note-container') || document;
+            const domModalTitle = modalRoot.querySelector('#detail-title, .title, .note-content .title')?.textContent?.trim() || '';
+            const domModalDesc = modalRoot.querySelector('#detail-desc, .desc, .note-content .desc')?.textContent?.trim() || '';
+            const domModalAuthor = modalRoot.querySelector('.author-container .username, .author-wrapper .name, .user-name')?.textContent?.trim() || '';
+
             const state = window.__INITIAL_STATE__;
             const noteMap = state?.note?.noteDetailMap || {};
+            const currentNoteId =
+              state?.note?.currentNoteId?.value ||
+              state?.note?.currentNoteId ||
+              state?.note?.firstNoteId?.value ||
+              urlTargetId ||
+              '';
+
             let activeNote = null;
+            let bestNoteScore = -1;
+
             for (const key of Object.keys(noteMap)) {
+              if (!key || key === 'undefined' || key === 'null') continue;
               const entry = noteMap[key];
               const candidate = entry?.note?.value || entry?.note || entry?.value?.note;
-              if (key && candidate) {
+              if (!candidate) continue;
+
+              let score = 10;
+              if (location.pathname.includes(key) || location.href.includes(key)) score += 5000;
+              if (currentNoteId && key === String(currentNoteId)) score += 4000;
+              const cTitle = (candidate.title || '').trim();
+              const cDesc = (candidate.desc || '').trim();
+              if (domModalTitle && cTitle && (cTitle === domModalTitle || domModalTitle.includes(cTitle))) {
+                score += 6000;
+              } else if (domModalDesc && cDesc && domModalDesc.slice(0, 16) === cDesc.slice(0, 16)) {
+                score += 4500;
+              }
+              if (domModalAuthor && candidate.user?.nickname === domModalAuthor) {
+                score += 1500;
+              }
+
+              if (score > bestNoteScore) {
+                bestNoteScore = score;
                 activeNote = candidate;
-                if (location.pathname.includes(key)) break;
               }
             }
+
+            // Also inspect Vue 3 component state on #noteContainer or bestVideo for search/liked modals
+            if (!activeNote && (bestVideo || modalRoot !== document)) {
+              walkVueComponents(bestVideo || modalRoot, (obj) => {
+                const cand = obj?.note?.value || obj?.note || obj?.noteDetail;
+                if (cand && (cand.video || cand.imageList || cand.noteId)) {
+                  activeNote = cand;
+                  return true;
+                }
+                return false;
+              });
+            }
+
             if (activeNote) {
+              const noteId = activeNote.noteId || activeNote.id || '';
+              if (noteId) {
+                result.activeMediaId = String(noteId);
+                addMediaHint(String(noteId));
+                result.canonicalUrl = 'https://www.xiaohongshu.com/explore/' + String(noteId);
+              }
               if (activeNote.title || activeNote.desc) {
                 result.title = (activeNote.title || activeNote.desc).slice(0, 80);
               }
@@ -867,10 +1439,16 @@ export class MediaDownloader {
                 result.videoUrl = 'https://sns-video-bd.xhscdn.com/' + String(originKey).replace(/^\\/+/, '');
                 result.qualityLabel = '小红书无水印原片直链';
               } else {
-                const h264 = activeNote.video?.media?.stream?.h264;
-                if (Array.isArray(h264) && h264.length > 0 && h264[0].masterUrl) {
-                  result.videoUrl = h264[0].masterUrl;
-                  result.qualityLabel = '小红书高清视频流';
+                const streams = [
+                  ...(activeNote.video?.media?.stream?.h264 || []),
+                  ...(activeNote.video?.media?.stream?.h265 || []),
+                ];
+                if (streams.length > 0) {
+                  streams.sort((a, b) => (b.height || b.size || 0) - (a.height || a.size || 0));
+                  if (streams[0]?.masterUrl) {
+                    result.videoUrl = streams[0].masterUrl;
+                    result.qualityLabel = '小红书高清视频流';
+                  }
                 }
               }
               if (Array.isArray(activeNote.imageList) && activeNote.imageList.length > 0) {
@@ -882,65 +1460,486 @@ export class MediaDownloader {
                     result.qualityLabel = '小红书实况图文视频流';
                   }
                 }
-                if (activeNote.type !== 'video' && !originKey) {
+                if (activeNote.type !== 'video' && !originKey && !result.videoUrl) {
                   result.isImagePost = true;
                 }
               }
             }
-            // DOM fallback for Xiaohongshu carousel images & title
-            const descEl = document.querySelector('#detail-title, .title, .note-content .title');
-            if (descEl && descEl.textContent?.trim()) {
-              result.title = descEl.textContent.trim();
+            if (domModalTitle) {
+              result.title = domModalTitle;
             }
-            const xhsSlideImgs = Array.from(document.querySelectorAll(
+            if (!result.author && domModalAuthor) {
+              result.author = domModalAuthor;
+            }
+            const xhsSlideImgs = Array.from(modalRoot.querySelectorAll(
               '.swiper-slide:not(.swiper-slide-duplicate) img, .note-slider-img, .media-container img'
             ))
               .map(img => img.getAttribute('src') || '')
               .filter(u => u && !u.includes('avatar'));
-            if (xhsSlideImgs.length > 0) {
+            if (xhsSlideImgs.length > 0 && result.imageUrls.length === 0) {
               result.imageUrls.push(...xhsSlideImgs);
               if (!result.videoUrl) result.isImagePost = true;
             }
           } else if (platform === 'douyin') {
-            // Scope to active feed slide if inside Douyin vertical feed swiper
-            const activeRoot = document.querySelector('[data-e2e="feed-active-video"]') || document;
-            const activeVideoEl = activeRoot !== document ? activeRoot.querySelector('video') : null;
+            // CRITICAL: Scope activeRoot strictly to bestVideo's own slide/card/modal container!
+            // Never blindly call document.querySelector('[data-e2e="feed-active-video"]') which grabs
+            // the hidden background recommendation feed when watching Search Results or Profile Liked Videos!
+            let activeRoot = null;
+            if (bestVideo && typeof bestVideo.closest === 'function') {
+              activeRoot =
+                bestVideo.closest(
+                  '[data-e2e="detail-video"], .modal-video-container, [data-e2e="feed-active-video"], [data-e2e="search-card-video"], .swiper-slide-active, [data-e2e="video-player-container"]'
+                );
+              if (!activeRoot) {
+                let p = bestVideo.parentElement;
+                let d = 0;
+                while (p && p !== document.body && d < 8) {
+                  if (p.querySelector && p.querySelector('[data-e2e="video-desc"], .video-info-detail, [data-e2e="video-author-name"]')) {
+                    activeRoot = p;
+                    break;
+                  }
+                  p = p.parentElement;
+                  d++;
+                }
+              }
+            }
+            if (!activeRoot) {
+              const allActiveFeeds = Array.from(document.querySelectorAll('[data-e2e="detail-video"], [data-e2e="feed-active-video"]')).filter(isElementVisible);
+              // Foreground modals appear later in DOM order than background feeds
+              activeRoot = allActiveFeeds.length > 0 ? allActiveFeeds[allActiveFeeds.length - 1] : document;
+            }
+
+            const activeVideoEl = bestVideo || (activeRoot !== document && activeRoot.querySelector ? activeRoot.querySelector('video') : null);
             if (activeVideoEl) {
               const activeDirectSrc = getDirectHttpSrc(activeVideoEl);
               if (activeDirectSrc) result.videoUrl = activeDirectSrc;
             }
-            const titleEl = activeRoot.querySelector('[data-e2e="video-desc"], .video-info-detail .title, .arnSiSbK') ||
-              document.querySelector('[data-e2e="video-desc"], .video-info-detail .title, .arnSiSbK');
-            if (titleEl && titleEl.textContent?.trim()) {
-              result.title = titleEl.textContent.trim().slice(0, 80);
+
+            // Helper to extract Douyin watermark-free video URL & metadata from an aweme/video object
+            const extractFromDouyinAwemeObj = (obj) => {
+              if (!obj || typeof obj !== 'object') return null;
+              const vObj = obj.video || (obj.playAddr || obj.play_addr || obj.bitRateList ? obj : null);
+              let streamUrl = '';
+
+              const pickBestDouyinUrl = (list) => {
+                if (!Array.isArray(list)) return '';
+                const urls = [];
+                for (const item of list) {
+                  if (typeof item === 'string') {
+                    const u = toHttpUrl(item);
+                    if (u) urls.push(u);
+                  } else if (item && typeof item === 'object') {
+                    const u = toHttpUrl(item.src || item.url || item.main_url || '');
+                    if (u) urls.push(u);
+                    if (Array.isArray(item.urlList || item.url_list)) {
+                      for (const sub of (item.urlList || item.url_list)) {
+                        const su = toHttpUrl(sub);
+                        if (su) urls.push(su);
+                      }
+                    }
+                  }
+                }
+                return (
+                  urls.find(u => u.includes('/aweme/v1/play') || u.includes('douyinvod.com')) ||
+                  urls[0] ||
+                  ''
+                );
+              };
+
+              if (vObj) {
+                const bitRates = vObj.bitRateList || vObj.bit_rate;
+                if (Array.isArray(bitRates) && bitRates.length > 0) {
+                  const sorted = [...bitRates].sort((a, b) => (b.bitRate || b.bit_rate || 0) - (a.bitRate || a.bit_rate || 0));
+                  for (const br of sorted) {
+                    const u = pickBestDouyinUrl(br.playAddr || br.play_addr?.url_list || br.play_addr);
+                    if (u) {
+                      streamUrl = u;
+                      break;
+                    }
+                  }
+                }
+                if (!streamUrl) {
+                  streamUrl =
+                    pickBestDouyinUrl(vObj.playAddr) ||
+                    pickBestDouyinUrl(vObj.play_addr?.url_list) ||
+                    toHttpUrl(vObj.playApi || vObj.play_addr?.uri || '');
+                }
+              }
+
+              // Also support XGPlayer config.url array/string directly on player props
+              if (!streamUrl && (obj.url || obj.playUrl || obj.config?.url)) {
+                const rawU = obj.url || obj.playUrl || obj.config?.url;
+                streamUrl = Array.isArray(rawU) ? pickBestDouyinUrl(rawU) : toHttpUrl(rawU);
+              }
+
+              const awemeId = String(obj.awemeId || obj.aweme_id || obj.group_id || obj.vid || '');
+              const desc = obj.desc || obj.title || obj.caption || '';
+              const author = obj.author?.nickname || obj.authorInfo?.nickname || obj.user?.nickname || '';
+              const cover =
+                vObj?.cover?.url_list?.[0] ||
+                vObj?.originCover?.url_list?.[0] ||
+                vObj?.coverUrl ||
+                obj.coverUrl ||
+                '';
+              const rawImgs = obj.images || obj.image_infos || obj.imgBitrate || [];
+              const imgList = [];
+              if (Array.isArray(rawImgs)) {
+                for (const im of rawImgs) {
+                  const iu =
+                    im?.url_list?.[0] ||
+                    im?.urlList?.[0] ||
+                    im?.download_url_list?.[0] ||
+                    (typeof im === 'string' ? im : '');
+                  if (iu && toHttpUrl(iu)) imgList.push(toHttpUrl(iu));
+                }
+              }
+
+              if (!streamUrl && !awemeId && imgList.length === 0) return null;
+              return { streamUrl, awemeId, desc, author, cover, imgList };
+            };
+
+            // 1. Check XGPlayer instance on activeVideoEl or activeRoot
+            const playerContainers = [
+              activeVideoEl,
+              activeVideoEl?.parentElement,
+              activeRoot !== document && activeRoot?.querySelector ? activeRoot.querySelector('.xgplayer') : null,
+            ].filter(Boolean);
+            for (const pc of playerContainers) {
+              const pInst = pc.player || pc.__player__ || pc._player;
+              if (pInst) {
+                const extracted = extractFromDouyinAwemeObj(pInst.config || pInst);
+                if (extracted?.streamUrl && !result.videoUrl) {
+                  result.videoUrl = extracted.streamUrl;
+                }
+              }
             }
-            const authorEl = activeRoot.querySelector('[data-e2e="video-author-name"], [data-e2e="user-title"]') ||
-              document.querySelector('[data-e2e="video-author-name"], [data-e2e="user-title"]');
-            if (authorEl && authorEl.textContent?.trim()) {
-              result.author = authorEl.textContent.trim();
+
+            // 2. Walk React Fiber tree starting from activeVideoEl / activeRoot to get exact awemeInfo
+            let fiberMatched = null;
+            const searchObjForDouyin = (rootObj, depth = 0, seen = new Set()) => {
+              if (!rootObj || typeof rootObj !== 'object' || depth > 4 || seen.has(rootObj)) return null;
+              seen.add(rootObj);
+              const direct = extractFromDouyinAwemeObj(rootObj);
+              if (direct && (direct.streamUrl || direct.imgList.length > 0)) {
+                if (!urlTargetId || !direct.awemeId || direct.awemeId === urlTargetId) {
+                  return direct;
+                }
+              }
+              const subKeys = ['awemeInfo', 'aweme', 'data', 'item', 'cardData', 'detail', 'videoData', 'currentAweme', 'awemeDetail'];
+              for (const k of subKeys) {
+                if (rootObj[k] && typeof rootObj[k] === 'object') {
+                  const found = searchObjForDouyin(rootObj[k], depth + 1, seen);
+                  if (found) return found;
+                }
+              }
+              return null;
+            };
+
+            walkReactFibers(activeVideoEl || (activeRoot !== document ? activeRoot : null), (propsOrState) => {
+              const found = searchObjForDouyin(propsOrState);
+              if (found) {
+                fiberMatched = found;
+                return true;
+              }
+              return false;
+            });
+
+            // Also collect Fiber video URLs from inactive <video> elements so preloaded streams are blacklisted
+            for (const otherV of Array.from(document.querySelectorAll('video'))) {
+              if (otherV === activeVideoEl) continue;
+              walkReactFibers(otherV, (propsOrState) => {
+                const otherFound = searchObjForDouyin(propsOrState);
+                if (otherFound?.streamUrl && otherFound.streamUrl !== fiberMatched?.streamUrl) {
+                  addInactiveUrl(otherFound.streamUrl);
+                  return true;
+                }
+                return false;
+              }, 15);
             }
-            // Douyin图文作品检测
-            const dyImgs = Array.from(activeRoot.querySelectorAll(
+
+            if (fiberMatched) {
+              if (fiberMatched.streamUrl) result.videoUrl = fiberMatched.streamUrl;
+              if (fiberMatched.desc) result.title = String(fiberMatched.desc).slice(0, 80);
+              if (fiberMatched.author) result.author = String(fiberMatched.author);
+              if (fiberMatched.cover && !result.coverUrl) result.coverUrl = toHttpUrl(fiberMatched.cover);
+              if (fiberMatched.awemeId) {
+                result.activeMediaId = fiberMatched.awemeId;
+                addMediaHint(fiberMatched.awemeId);
+              }
+              if (fiberMatched.imgList?.length > 0) {
+                result.imageUrls.push(...fiberMatched.imgList);
+              }
+            }
+
+            // Check DOM attributes on activeRoot for awemeId if still unknown
+            if (!result.activeMediaId && activeRoot && activeRoot !== document) {
+              const vidAttr =
+                (typeof activeRoot.getAttribute === 'function' &&
+                  (activeRoot.getAttribute('data-e2e-vid') || activeRoot.getAttribute('data-aweme-id') || activeRoot.getAttribute('data-id'))) ||
+                activeRoot.querySelector?.('[data-e2e-vid]')?.getAttribute?.('data-e2e-vid') ||
+                activeRoot.querySelector?.('a[href*="/video/"]')?.getAttribute?.('href')?.match(/\\/video\\/(\\d{10,25})/)?.[1] ||
+                '';
+              if (vidAttr && /^\\d{10,25}$/.test(vidAttr)) {
+                result.activeMediaId = vidAttr;
+                addMediaHint(vidAttr);
+              }
+            }
+
+            // 3. In-page Douyin Detail API fallback if activeMediaId (e.g. ?modal_id=... in Search or Liked Videos) is known but videoUrl is still empty
+            if (result.activeMediaId && !result.videoUrl && result.imageUrls.length === 0) {
+              try {
+                const detailResp = await fetch(
+                  'https://www.douyin.com/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383&aweme_id=' +
+                    encodeURIComponent(result.activeMediaId),
+                  { credentials: 'include' }
+                );
+                const detailJson = await detailResp.json();
+                const detailFromApi = extractFromDouyinAwemeObj(detailJson?.aweme_detail);
+                if (detailFromApi) {
+                  if (detailFromApi.streamUrl) result.videoUrl = detailFromApi.streamUrl;
+                  if (detailFromApi.desc && !result.title) result.title = detailFromApi.desc.slice(0, 80);
+                  if (detailFromApi.author && !result.author) result.author = detailFromApi.author;
+                  if (detailFromApi.imgList?.length > 0) result.imageUrls.push(...detailFromApi.imgList);
+                }
+              } catch {}
+            }
+
+            // 4. Scoped DOM fallback for title & author (strictly inside activeRoot first!)
+            if (!fiberMatched?.desc) {
+              const titleEl =
+                (activeRoot && activeRoot.querySelector &&
+                  activeRoot.querySelector('[data-e2e="video-desc"], .video-info-detail .title, .arnSiSbK, [data-e2e="search-card-title"]')) ||
+                (activeRoot === document
+                  ? document.querySelector('[data-e2e="video-desc"], .video-info-detail .title, .arnSiSbK')
+                  : null);
+              if (titleEl && titleEl.textContent?.trim()) {
+                result.title = titleEl.textContent.trim().slice(0, 80);
+              }
+            }
+            if (!result.author) {
+              const authorEl =
+                (activeRoot && activeRoot.querySelector &&
+                  activeRoot.querySelector('[data-e2e="video-author-name"], [data-e2e="user-title"]')) ||
+                (activeRoot === document
+                  ? document.querySelector('[data-e2e="video-author-name"], [data-e2e="user-title"]')
+                  : null);
+              if (authorEl && authorEl.textContent?.trim()) {
+                result.author = authorEl.textContent.trim().replace(/^@/, '');
+              }
+            }
+
+            // Douyin 图文作品检测 (scoped to activeRoot)
+            const dyImgs = Array.from((activeRoot || document).querySelectorAll(
               '[data-e2e="aweme-images"] img, .focusPanel img, .swiper-slide:not(.swiper-slide-duplicate) img[src*="douyinpic.com"]'
             ))
               .map(img => img.getAttribute('src') || '')
               .filter(u => u && !u.includes('avatar') && !u.includes('100x100'));
-            if (dyImgs.length > 0) {
+            if (dyImgs.length > 0 && result.imageUrls.length === 0) {
               result.imageUrls.push(...dyImgs);
-              if (location.pathname.includes('/note/') || !result.videoUrl) {
-                result.isImagePost = true;
-              }
+            }
+            if (result.imageUrls.length > 0 && (location.pathname.includes('/note/') || !result.videoUrl)) {
+              result.isImagePost = true;
+            }
+            if (result.activeMediaId && /^\\d{10,25}$/.test(result.activeMediaId)) {
+              result.canonicalUrl = result.isImagePost
+                ? 'https://www.douyin.com/note/' + result.activeMediaId
+                : 'https://www.douyin.com/video/' + result.activeMediaId;
             }
             if (result.videoUrl) {
               result.qualityLabel = '抖音高清无水印原片流';
             }
           } else if (platform === 'kuaishou') {
-            const ksTitle = document.querySelector('.video-info-title, .caption-container, .kwai-player-title');
-            if (ksTitle && ksTitle.textContent?.trim()) {
-              result.title = ksTitle.textContent.trim().slice(0, 80);
+            // Scope activeRoot to bestVideo's player/card container
+            let activeRoot = null;
+            if (bestVideo && typeof bestVideo.closest === 'function') {
+              activeRoot = bestVideo.closest(
+                '.kwai-player-container, .player-container, .video-card, .feed-item, .short-video-player, .search-video-item, .swiper-slide-active'
+              );
+              if (!activeRoot) {
+                let p = bestVideo.parentElement;
+                let d = 0;
+                while (p && p !== document.body && d < 7) {
+                  if (p.querySelector && p.querySelector('.video-info-title, .caption-container, .kwai-player-title, .photo-caption, [class*="caption"]')) {
+                    activeRoot = p;
+                    break;
+                  }
+                  p = p.parentElement;
+                  d++;
+                }
+              }
             }
-            const ksImgs = Array.from(document.querySelectorAll(
-              '.atlas-preview img, .swiper-slide:not(.swiper-slide-duplicate) img[src*="yximgs.com"]'
+            if (!activeRoot) activeRoot = document;
+
+            const apolloRaw =
+              window.__APOLLO_STATE__?.defaultClient ||
+              window.__APOLLO_STATE__ ||
+              window.__APOLLO_CLIENT__?.cache?.extract?.() ||
+              window.__INITIAL_STATE__ ||
+              {};
+
+            const resolveRef = (val) => {
+              if (val && typeof val === 'object' && typeof val.__ref === 'string' && apolloRaw[val.__ref]) {
+                return apolloRaw[val.__ref];
+              }
+              return val;
+            };
+
+            const extractKuaishouPhoto = (rawObj) => {
+              const obj = resolveRef(rawObj);
+              if (!obj || typeof obj !== 'object') return null;
+              let streamUrl = '';
+
+              const manifest = resolveRef(obj.manifest || obj.manifestH265);
+              if (manifest && typeof manifest === 'object') {
+                const adaptSet = Array.isArray(manifest.adaptationSet) ? manifest.adaptationSet : [];
+                for (const ad of adaptSet) {
+                  const resolvedAd = resolveRef(ad);
+                  const reps = Array.isArray(resolvedAd?.representation) ? resolvedAd.representation : [];
+                  if (reps.length > 0) {
+                    const resolvedReps = reps.map(resolveRef).filter(Boolean);
+                    resolvedReps.sort((a, b) => (b.maxBitrate || b.bitrate || b.height || 0) - (a.maxBitrate || a.bitrate || a.height || 0));
+                    const topRep = resolvedReps[0];
+                    const u = toHttpUrl(topRep?.url || (Array.isArray(topRep?.backupUrl) ? topRep.backupUrl[0] : '') || '');
+                    if (u) {
+                      streamUrl = u;
+                      break;
+                    }
+                  }
+                }
+              }
+
+              if (!streamUrl) {
+                streamUrl =
+                  toHttpUrl(obj.photoUrl || obj.mp4Url || obj.photoH265Url || '') ||
+                  toHttpUrl(Array.isArray(obj.mainMvUrls) ? obj.mainMvUrls[0]?.url : '');
+              }
+
+              const photoId = String(obj.id || obj.photoId || '');
+              const caption = (obj.caption || obj.title || '').trim();
+              const userObj = resolveRef(obj.user || obj.author);
+              const author = (userObj?.name || userObj?.userName || '').trim();
+              const coverUrl = toHttpUrl(obj.coverUrl || obj.webpCoverUrl || '');
+              const duration = Number(obj.duration || 0);
+
+              if (!streamUrl && !photoId) return null;
+              return { streamUrl, photoId, caption, author, coverUrl, duration };
+            };
+
+            // 1. Walk Vue 2 / Vue 3 component instances on bestVideo / activeRoot
+            let matchedKs = null;
+            const searchVueForKuaishou = (rootObj, depth = 0, seen = new Set()) => {
+              if (!rootObj || typeof rootObj !== 'object' || depth > 4 || seen.has(rootObj)) return null;
+              seen.add(rootObj);
+              const direct = extractKuaishouPhoto(rootObj);
+              if (direct && direct.streamUrl) return direct;
+              const subKeys = ['photo', 'video', 'item', 'currentPhoto', 'feed', 'data', 'videoData', 'detail'];
+              for (const k of subKeys) {
+                if (rootObj[k] && typeof rootObj[k] === 'object') {
+                  const found = searchVueForKuaishou(rootObj[k], depth + 1, seen);
+                  if (found) return found;
+                }
+              }
+              return null;
+            };
+
+            if (bestVideo || activeRoot !== document) {
+              walkVueComponents(bestVideo || activeRoot, (compObj) => {
+                const found = searchVueForKuaishou(compObj);
+                if (found) {
+                  matchedKs = found;
+                  return true;
+                }
+                return false;
+              });
+            }
+
+            // 2. Inspect window.__APOLLO_STATE__ (covers unlogged-in 精彩推荐 /brilliant, /new-reco, /search/video, /profile/..., /short-video/...)
+            const stripQ = (u) => (u || '').split('?')[0];
+            const activeCoverKeys = new Set();
+            if (bestVideo?.poster) activeCoverKeys.add(stripQ(bestVideo.poster));
+            if (activeRoot && activeRoot.querySelectorAll) {
+              for (const im of Array.from(activeRoot.querySelectorAll('img'))) {
+                const s = im.getAttribute('src') || '';
+                if (s && !s.includes('avatar')) activeCoverKeys.add(stripQ(toHttpUrl(s)));
+              }
+            }
+            const activeDomText = ((activeRoot !== document ? activeRoot : document.body)?.innerText || '').replace(/\\s+/g, ' ').trim();
+            const domCaptionEl = (activeRoot || document).querySelector(
+              '.video-info-title, .caption-container, .kwai-player-title, .photo-caption, .video-caption, [class*="caption"]'
+            );
+            const domCaptionText = domCaptionEl?.textContent?.trim() || '';
+            const activeVideoDurMs = bestVideo && bestVideo.duration > 0 ? bestVideo.duration * 1000 : 0;
+
+            const apolloCandidates = [];
+            for (const key of Object.keys(apolloRaw)) {
+              const rawEntry = apolloRaw[key];
+              if (!rawEntry || typeof rawEntry !== 'object') continue;
+              const cand = extractKuaishouPhoto(rawEntry);
+              if (!cand || !cand.streamUrl) continue;
+
+              let score = 10;
+              if (urlTargetId && cand.photoId === urlTargetId) score += 10000;
+              if (matchedKs?.photoId && cand.photoId === matchedKs.photoId) score += 9500;
+              if (result.videoUrl && stripQ(cand.streamUrl) === stripQ(result.videoUrl)) score += 9000;
+              if (cand.coverUrl && activeCoverKeys.has(stripQ(cand.coverUrl))) score += 6000;
+              const cleanCap = cand.caption.replace(/\\s+/g, ' ').trim();
+              if (cleanCap && domCaptionText && (domCaptionText.includes(cleanCap.slice(0, 12)) || cleanCap.includes(domCaptionText.slice(0, 12)))) {
+                score += 5500;
+              } else if (cleanCap.length >= 6 && activeDomText.includes(cleanCap.slice(0, 14))) {
+                score += 4000;
+              }
+              if (activeVideoDurMs > 0 && cand.duration > 0 && Math.abs(cand.duration - activeVideoDurMs) < 1200) {
+                score += 2000;
+              }
+              apolloCandidates.push({ cand, score });
+            }
+
+            if (apolloCandidates.length > 0) {
+              apolloCandidates.sort((a, b) => b.score - a.score);
+              const topApollo = apolloCandidates[0].cand;
+              if (!matchedKs) matchedKs = topApollo;
+              // Record non-selected Apollo entities as inactive preload URLs so passive sniffer won't pick preloaded videos
+              for (let i = 1; i < apolloCandidates.length; i++) {
+                if (apolloCandidates[i].cand.streamUrl !== matchedKs.streamUrl) {
+                  addInactiveUrl(apolloCandidates[i].cand.streamUrl);
+                }
+              }
+            }
+
+            if (matchedKs) {
+              if (!result.videoUrl && matchedKs.streamUrl) {
+                result.videoUrl = matchedKs.streamUrl;
+              }
+              if (matchedKs.caption && !isGenericPageTitle(matchedKs.caption)) {
+                result.title = matchedKs.caption.slice(0, 80);
+              }
+              if (matchedKs.author) {
+                result.author = matchedKs.author.replace(/^@/, '');
+              }
+              if (matchedKs.coverUrl && !result.coverUrl) {
+                result.coverUrl = matchedKs.coverUrl;
+              }
+              if (matchedKs.photoId) {
+                result.activeMediaId = matchedKs.photoId;
+                addMediaHint(matchedKs.photoId);
+                result.canonicalUrl = 'https://www.kuaishou.com/short-video/' + matchedKs.photoId;
+              }
+            }
+
+            if (domCaptionText && !isGenericPageTitle(domCaptionText) && !result.title) {
+              result.title = domCaptionText.slice(0, 80);
+            }
+            if (!result.author) {
+              const ksAuthorEl = (activeRoot || document).querySelector(
+                '.profile-user-name, .user-name, .author-name, [class*="user-name"]'
+              );
+              if (ksAuthorEl && ksAuthorEl.textContent?.trim()) {
+                result.author = ksAuthorEl.textContent.trim().replace(/^@/, '');
+              }
+            }
+
+            const ksImgs = Array.from((activeRoot || document).querySelectorAll(
+              '.atlas-preview img, .swiper-slide:not(.swiper-slide-duplicate) img[src*="yximgs.com"], .swiper-slide:not(.swiper-slide-duplicate) img[src*="kwimgs.com"]'
             ))
               .map(img => img.getAttribute('src') || '')
               .filter(Boolean);
@@ -952,29 +1951,38 @@ export class MediaDownloader {
               result.qualityLabel = '快手高清无水印直链';
             }
           } else if (platform === 'youtube') {
-            const moviePlayer = document.getElementById('movie_player');
-            const playerResp = (moviePlayer && typeof moviePlayer.getPlayerResponse === 'function' ? moviePlayer.getPlayerResponse() : null) ||
+            const moviePlayer = document.getElementById('movie_player') || document.getElementById('shorts-player');
+            const playerResp =
+              (moviePlayer && typeof moviePlayer.getPlayerResponse === 'function' ? moviePlayer.getPlayerResponse() : null) ||
               window.ytInitialPlayerResponse;
-            if (playerResp?.videoDetails) {
+            const respVideoId = playerResp?.videoDetails?.videoId || '';
+            const isRespCurrent = !urlTargetId || !respVideoId || respVideoId === urlTargetId;
+
+            if (isRespCurrent && playerResp?.videoDetails) {
               if (playerResp.videoDetails.title) result.title = playerResp.videoDetails.title;
               if (playerResp.videoDetails.author) result.author = playerResp.videoDetails.author;
-              if (playerResp.videoDetails.videoId) {
-                result.coverUrl = 'https://i.ytimg.com/vi/' + playerResp.videoDetails.videoId + '/maxresdefault.jpg';
+              if (respVideoId) {
+                result.activeMediaId = respVideoId;
+                addMediaHint(respVideoId);
+                result.coverUrl = 'https://i.ytimg.com/vi/' + respVideoId + '/maxresdefault.jpg';
+                result.canonicalUrl = 'https://www.youtube.com/watch?v=' + respVideoId;
               }
             }
-            const formats = playerResp?.streamingData?.formats || [];
-            if (Array.isArray(formats) && formats.length > 0) {
-              const bestFmt = formats.find(f => f.url && f.mimeType?.includes('mp4')) || formats.find(f => f.url);
-              if (bestFmt?.url) {
-                result.videoUrl = bestFmt.url;
-                result.qualityLabel = 'YouTube 直链流 (' + (bestFmt.qualityLabel || 'HD') + ')';
+            if (isRespCurrent) {
+              const formats = playerResp?.streamingData?.formats || [];
+              if (Array.isArray(formats) && formats.length > 0) {
+                const bestFmt = formats.find(f => f.url && f.mimeType?.includes('mp4')) || formats.find(f => f.url);
+                if (bestFmt?.url) {
+                  result.videoUrl = bestFmt.url;
+                  result.qualityLabel = 'YouTube 直链流 (' + (bestFmt.qualityLabel || 'HD') + ')';
+                }
               }
-            }
-            const adaptive = playerResp?.streamingData?.adaptiveFormats || [];
-            if (Array.isArray(adaptive) && adaptive.length > 0) {
-              const bestAudio = adaptive.find(f => f.url && f.mimeType?.startsWith('audio/'));
-              if (bestAudio?.url) {
-                result.audioUrl = bestAudio.url;
+              const adaptive = playerResp?.streamingData?.adaptiveFormats || [];
+              if (Array.isArray(adaptive) && adaptive.length > 0) {
+                const bestAudio = adaptive.find(f => f.url && f.mimeType?.startsWith('audio/'));
+                if (bestAudio?.url) {
+                  result.audioUrl = bestAudio.url;
+                }
               }
             }
           }
@@ -1120,9 +2128,17 @@ export class MediaDownloader {
   ): Promise<MediaDownloadTask> {
     const binStatus = this.getBinaryStatus();
 
-    // Respect explicit Engine B selection when yt-dlp is available
+    // Respect explicit Engine B selection when yt-dlp is available, with automatic rescue via Engine A stream if yt-dlp extractor fails
     if (!requestEngineAllowsA(task.engine) && binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
-      return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'audio', binStatus);
+      try {
+        return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'audio', binStatus);
+      } catch (ytdlpErr) {
+        if (sniffed.audioUrl || (sniffed.videoUrl && !isSeparatedDashStream(sniffed.videoUrl, task.platform))) {
+          task.engine = 'engine-a';
+        } else {
+          throw ytdlpErr;
+        }
+      }
     }
 
     const directAudioUrl = sniffed.audioUrl;
@@ -1244,9 +2260,17 @@ export class MediaDownloader {
   ): Promise<MediaDownloadTask> {
     const binStatus = this.getBinaryStatus();
 
-    // Respect explicit Engine B selection when yt-dlp is available
+    // Respect explicit Engine B selection when yt-dlp is available, with automatic rescue via Engine A stream if yt-dlp extractor fails
     if (!requestEngineAllowsA(task.engine) && binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
-      return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', binStatus);
+      try {
+        return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', binStatus);
+      } catch (ytdlpErr) {
+        if (sniffed.videoUrl && !isSeparatedDashStream(sniffed.videoUrl, task.platform)) {
+          task.engine = 'engine-a';
+        } else {
+          throw ytdlpErr;
+        }
+      }
     }
 
     const isSeparatedDash = Boolean(

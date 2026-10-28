@@ -202,10 +202,10 @@ export const App: React.FC = () => {
     return () => clearInterval(interval);
   }, []);
 
-  // Manage WebContentsView visibility when settings modal, wizard, or download panel toggles
+  // Manage WebContentsView visibility when settings modal, wizard, download panel, or update prompt toggles
   useEffect(() => {
-    triVideoService.setPlatformViewVisible(!isSettingsOpen && !isWizardOpen && !isDownloadModalOpen);
-  }, [isSettingsOpen, isWizardOpen, isDownloadModalOpen]);
+    triVideoService.setPlatformViewVisible(!isSettingsOpen && !isWizardOpen && !isDownloadModalOpen && !isUpdatePromptOpen);
+  }, [isSettingsOpen, isWizardOpen, isDownloadModalOpen, isUpdatePromptOpen]);
 
   // Handle Escape key at app level when in fullscreen
   useEffect(() => {

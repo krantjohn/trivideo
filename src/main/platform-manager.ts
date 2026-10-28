@@ -750,16 +750,24 @@ export class PlatformManager {
 
     const contentView = this.mainWindow.contentView;
 
-    // 1. React modal is visible (Settings or Onboarding) -> hide all WebContentsViews
+    // 1. React modal is visible (Settings, Onboarding, or DownloadModal) -> detach all WebContentsViews
+    // Preserve each view's width/height at offscreen (-10000, -10000) so virtualized video swipers
+    // (Douyin/Kuaishou) do not fire destructive 0x0 resize events and DOM bounding rects stay valid.
     if (!this.platformViewVisible) {
-      for (const view of this.platformViews.values()) {
+      for (const [p, view] of this.platformViews.entries()) {
         if (contentView.children.includes(view)) {
           contentView.removeChildView(view);
         }
         if (typeof (view as any).setVisible === 'function') {
           (view as any).setVisible(false);
         }
-        view.setBounds({ x: -10000, y: -10000, width: 0, height: 0 });
+        const b = this.getPlatformBounds(p);
+        view.setBounds({
+          x: -10000,
+          y: -10000,
+          width: Math.max(320, Math.round(b.width || 1200)),
+          height: Math.max(240, Math.round(b.height || 798)),
+        });
       }
       return;
     }
