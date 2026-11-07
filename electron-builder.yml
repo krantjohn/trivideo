@@ -6,6 +6,7 @@ directories:
   buildResources: resources
 files:
   - dist/**/*
+  - resources/**/*
   - package.json
 win:
   target:

@@ -7,7 +7,7 @@ import {
   ChevronRight,
   Tv,
   Flame,
-  Layers,
+
   Sparkles,
   Youtube,
   Video,
@@ -18,6 +18,7 @@ import {
 import { PlatformId, PlatformConfig, ViewMode, PlatformSessionStatus, ThemeId } from '../../types';
 import { CatPawIcon, CatCompanionWidget } from '../assets/CatAssets';
 import { WaxSealIcon, HangingBannerTab } from '../assets/AdventureAssets';
+import appIconUrl from '../assets/app-icon.png';
 
 const THEME_INFO: Record<ThemeId, { name: string; icon: React.ReactNode }> = {
   adventure: { name: '羊皮纸冒险', icon: <WaxSealIcon size={18} /> },
@@ -126,7 +127,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               flexShrink: 0,
             }}
           >
-            {theme === 'adventure' ? <WaxSealIcon size={22} /> : theme === 'cat' ? <CatPawIcon size={20} color="#ffffff" /> : <Layers size={20} />}
+            <img src={appIconUrl} alt="同画" style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 'var(--radius-md)' }} />
           </div>
 
           {!collapsed && (
