@@ -37,6 +37,7 @@ interface SettingsModalProps {
   sessionStatuses: Record<PlatformId, PlatformSessionStatus>;
   onClearSession: (platform: PlatformId) => void;
   onClearAllCache: () => void;
+  onSessionsTabActive?: (active: boolean) => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -47,10 +48,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   sessionStatuses,
   onClearSession,
   onClearAllCache,
+  onSessionsTabActive,
 }) => {
   const [activeTab, setActiveTab] = useState<'general' | 'platforms' | 'sessions' | 'security' | 'updates'>('general');
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
-  const [currentVersion, setCurrentVersion] = useState<string>('1.0.3');
+  const [currentVersion, setCurrentVersion] = useState<string>('1.5.0');
   const [updateState, setUpdateState] = useState<'idle' | 'checking' | 'available' | 'uptodate' | 'downloading' | 'ready' | 'error'>('idle');
   const [downloadProgress, setDownloadProgress] = useState<{ percent: number; transferred: number; total: number } | null>(null);
   const [updateErrorMsg, setUpdateErrorMsg] = useState<string | null>(null);
@@ -62,7 +64,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     triVideoService.getAppVersion().then((v) => {
       if (v) setCurrentVersion(v);
     }).catch(() => {});
-  }, [isOpen]);
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!onSessionsTabActive) return;
+    onSessionsTabActive(isOpen && activeTab === 'sessions');
+    return () => {
+      onSessionsTabActive(false);
+    };
+  }, [isOpen, activeTab, onSessionsTabActive]);
 
   const ALL_PLATFORMS: { id: PlatformId; name: string; englishName: string; brandColor: string; icon: React.ReactNode; desc: string }[] = [
     { id: 'bilibili', name: '哔哩哔哩', englishName: 'Bilibili', brandColor: '#00AEEC', icon: <Tv size={18} />, desc: '番剧动漫与UP主创作社区' },
@@ -744,12 +754,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
 
                       <button
-                        onClick={() => {
+                        onClick={async () => {
                           const nextState = !settings.customBgEnabled;
+                          let nextImage = settings.customBgImage;
+                          if (nextState && !nextImage) {
+                            try {
+                              const full = await triVideoService.getSettings();
+                              if (full?.customBgImage) {
+                                nextImage = full.customBgImage;
+                              }
+                            } catch {
+                              // ignore
+                            }
+                            if (!nextImage) {
+                              // If enabling without an image, default to the first cute cat wallpaper
+                              nextImage = CAT_WALLPAPERS[0].id;
+                            }
+                          }
                           onUpdateSettings({
                             customBgEnabled: nextState,
-                            // If enabling without an image, default to the first cute cat wallpaper
-                            customBgImage: nextState && !settings.customBgImage ? CAT_WALLPAPERS[0].id : settings.customBgImage,
+                            customBgImage: nextImage,
                           });
                           showToast(nextState ? '已启用磨砂背景效果' : '已关闭磨砂背景');
                         }}

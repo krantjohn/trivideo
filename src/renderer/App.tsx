@@ -40,16 +40,31 @@ import {
 } from '../types';
 import { resolveWallpaperUrl } from './assets/CatAssets';
 
+const getInitialBootQuery = (): { theme: ThemeId; collapsed: boolean } => {
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    const t = sp.get('theme') as ThemeId | null;
+    const collapsed = sp.get('collapsed') === '1';
+    return {
+      theme: t || 'dark',
+      collapsed,
+    };
+  } catch {
+    return { theme: 'dark', collapsed: false };
+  }
+};
+
 export const App: React.FC = () => {
+  const initialBootQuery = getInitialBootQuery();
   const [platforms, setPlatforms] = useState<PlatformConfig[]>([]);
   const [activePlatform, setActivePlatform] = useState<PlatformId>('bilibili');
   const [viewMode, setViewMode] = useState<ViewMode>('platform');
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [theme, setTheme] = useState<ThemeId>('dark');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(initialBootQuery.collapsed);
+  const [theme, setTheme] = useState<ThemeId>(initialBootQuery.theme);
   const [settings, setSettings] = useState<AppSettings>({
-    theme: 'dark',
+    theme: initialBootQuery.theme,
     lastPlatform: 'bilibili',
-    sidebarCollapsed: false,
+    sidebarCollapsed: initialBootQuery.collapsed,
     hardwareAcceleration: true,
     clearCacheOnExit: false,
     userAgentType: 'chrome',
@@ -74,6 +89,7 @@ export const App: React.FC = () => {
   const [isMaximized, setIsMaximized] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isSessionsTabOpen, setIsSessionsTabOpen] = useState(false);
   const [isWizardOpen, setIsWizardOpen] = useState(false);
   const [isDownloadModalOpen, setIsDownloadModalOpen] = useState(false);
   const [selectedDownloadPane, setSelectedDownloadPane] = useState<string>('pane-1');
@@ -101,6 +117,7 @@ export const App: React.FC = () => {
   const lastBoundsRef = useRef<{ x: number; y: number; width: number; height: number } | null>(null);
   const lastViewVisibleRef = useRef<boolean | null>(null);
   const bootstrapResolvedRef = useRef<boolean>(false);
+  const customBgTouchedRef = useRef<boolean>(false);
 
   // Sync theme to root html element
   useEffect(() => {
@@ -216,31 +233,36 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Load & poll session statuses + full settings only while Settings modal is open
+  // Hydrate full settings (such as omitted large customBgImage) immediately on Settings open
+  // without waking unused Chromium partitions.
   useEffect(() => {
     if (!isSettingsOpen) return;
     let active = true;
 
-    const refreshSettingsData = async () => {
-      try {
-        const [statuses, fullSettings] = await Promise.all([
-          triVideoService.getSessionStatus(),
-          triVideoService.getSettings(),
-        ]);
-        if (!active) return;
-        if (statuses) {
-          setSessionStatuses((prev) => ({ ...prev, ...statuses }));
-        }
-        if (fullSettings) {
-          setSettings(fullSettings);
-        }
-      } catch {
-        // ignore
-      }
-    };
+    triVideoService
+      .getSettings()
+      .then((fullSettings) => {
+        if (!active || !fullSettings) return;
+        setSettings((prev) => {
+          if (customBgTouchedRef.current || prev.customBgImage || !fullSettings.customBgImage) {
+            return prev;
+          }
+          return { ...prev, customBgImage: fullSettings.customBgImage };
+        });
+      })
+      .catch(() => {});
 
-    refreshSettingsData();
-    const interval = setInterval(async () => {
+    return () => {
+      active = false;
+    };
+  }, [isSettingsOpen]);
+
+  // Load & poll session statuses ONLY while Settings "平台会话隔离" tab is open
+  useEffect(() => {
+    if (!isSettingsOpen || !isSessionsTabOpen) return;
+    let active = true;
+
+    const refreshSessions = async () => {
       try {
         const statuses = await triVideoService.getSessionStatus();
         if (active && statuses) {
@@ -249,13 +271,16 @@ export const App: React.FC = () => {
       } catch {
         // ignore
       }
-    }, 15000);
+    };
+
+    refreshSessions();
+    const interval = setInterval(refreshSessions, 15000);
 
     return () => {
       active = false;
       clearInterval(interval);
     };
-  }, [isSettingsOpen]);
+  }, [isSettingsOpen, isSessionsTabOpen]);
 
   // Manage WebContentsView visibility when settings modal, wizard, download panel, or update prompt toggles
   useEffect(() => {
@@ -553,6 +578,9 @@ export const App: React.FC = () => {
   };
 
   const handleUpdateSettings = (updated: Partial<AppSettings>) => {
+    if (updated.customBgImage !== undefined) {
+      customBgTouchedRef.current = true;
+    }
     setSettings((prev) => {
       const next = { ...prev, ...updated };
       if (updated.enabledPlatformIds && updated.enabledPlatformIds.length > 0) {
@@ -568,7 +596,7 @@ export const App: React.FC = () => {
 
   const handleClearSession = async (platform: PlatformId) => {
     await triVideoService.clearPlatformSession(platform);
-    const updated = await triVideoService.getSessionStatus();
+    const updated = await triVideoService.getSessionStatus(platform);
     setSessionStatuses((prev) => ({ ...prev, ...updated }));
   };
 
@@ -847,6 +875,7 @@ export const App: React.FC = () => {
             sessionStatuses={sessionStatuses}
             onClearSession={handleClearSession}
             onClearAllCache={handleClearAllCache}
+            onSessionsTabActive={setIsSessionsTabOpen}
           />
         </Suspense>
       )}

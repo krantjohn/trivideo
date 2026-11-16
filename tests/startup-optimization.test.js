@@ -273,3 +273,27 @@ test('Startup Optimization: StorageManager debounces addHistory, flushes synchro
   assert.equal(reloaded.getHistory().length, 1);
   assert.equal(reloaded.getHistory()[0].title, '测试视频');
 });
+
+test('Startup Optimization: switchPlatform with skipHomeLoad skips homeUrl in updateViewPlacement before navigate', () => {
+  const storagePath = getTempStoragePath('trivideo-skip-home');
+  const storage = new StorageManager(storagePath);
+  storage.updateSettings({
+    platformSetupCompleted: true,
+    lastPlatform: 'douyin',
+    enabledPlatformIds: ['bilibili', 'douyin', 'kuaishou'],
+  });
+
+  const win = new MockBrowserWindow();
+  const sm = new SessionManager();
+  const pm = new PlatformManager(win, sm, storage, { deferInitialLoad: true });
+  pm.loadInitialViews();
+
+  // Switch to bilibili with skipHomeLoad: true (as openLoginModal does before navigate(loginUrl))
+  pm.switchPlatform('bilibili', { skipHomeLoad: true });
+  const biliView = pm.platformViews.getRaw('bilibili');
+  assert.ok(biliView);
+  assert.equal(biliView.webContents.loadedUrls.length, 0, 'skipHomeLoad must not trigger homeUrl load inside updateViewPlacement');
+
+  pm.navigate('https://passport.bilibili.com/login');
+  assert.deepEqual(biliView.webContents.loadedUrls, ['https://passport.bilibili.com/login']);
+});

@@ -36,7 +36,11 @@ if (!gotTheLock) {
     if (!sessionManager) sessionManager = new SessionCls();
 
     const initialSettings = storageManager.getSettings();
-    mainWindow = createMainWindow({ theme: initialSettings.theme, autoLoad: false });
+    mainWindow = createMainWindow({
+      theme: initialSettings.theme,
+      sidebarCollapsed: initialSettings.sidebarCollapsed,
+      autoLoad: false,
+    });
     platformManager = new PlatformCls(mainWindow, sessionManager, storageManager, {
       deferInitialLoad: true,
     });
@@ -49,18 +53,25 @@ if (!gotTheLock) {
     );
 
     // Load renderer UI first with IPC handlers already registered
-    loadMainWindow(mainWindow);
+    loadMainWindow(mainWindow, {
+      theme: initialSettings.theme,
+      sidebarCollapsed: initialSettings.sidebarCollapsed,
+    });
 
-    // Start active platform view load once UI shell DOM is ready (zero startup contention)
+    // Start media sniffer & active platform WebContentsView load right after first window paint
+    // so mainWindow shows immediately without renderer/module startup contention.
     let startedInitialPlatformLoad = false;
     const startInitialPlatformLoad = () => {
       if (startedInitialPlatformLoad) return;
       startedInitialPlatformLoad = true;
+      if (!mainWindow || mainWindow.isDestroyed()) return;
       ensureMediaDownloader();
       platformManager?.loadInitialViews();
     };
 
-    mainWindow.webContents.once('dom-ready', startInitialPlatformLoad);
+    mainWindow.once('ready-to-show', () => {
+      setImmediate(startInitialPlatformLoad);
+    });
     const fallbackTimer = setTimeout(startInitialPlatformLoad, 450);
     if (typeof fallbackTimer.unref === 'function') {
       fallbackTimer.unref();

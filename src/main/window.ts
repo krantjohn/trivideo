@@ -16,23 +16,40 @@ const THEME_BG_COLORS: Record<string, string> = {
   system: '#121316',
 };
 
-export function loadMainWindow(mainWindow: BrowserWindow): void {
+export function loadMainWindow(
+  mainWindow: BrowserWindow,
+  options?: { theme?: ThemeId; sidebarCollapsed?: boolean }
+): void {
+  const query: Record<string, string> = {};
+  if (options?.theme) {
+    query.theme = options.theme;
+  }
+  if (typeof options?.sidebarCollapsed === 'boolean') {
+    query.collapsed = options.sidebarCollapsed ? '1' : '0';
+  }
+  const qs = new URLSearchParams(query).toString();
+
   const devServerUrl =
     process.env.VITE_DEV_SERVER_URL || (process.env.NODE_ENV === 'development' ? 'http://localhost:5173' : null);
   const localHtml = path.join(__dirname, '../renderer/index.html');
 
   if (devServerUrl) {
-    mainWindow.loadURL(devServerUrl).catch(() => {
+    const targetUrl = qs ? `${devServerUrl}${devServerUrl.includes('?') ? '&' : '?'}${qs}` : devServerUrl;
+    mainWindow.loadURL(targetUrl).catch(() => {
       if (fs.existsSync(localHtml)) {
-        mainWindow.loadFile(localHtml);
+        mainWindow.loadFile(localHtml, qs ? { query } : undefined);
       }
     });
   } else if (fs.existsSync(localHtml)) {
-    mainWindow.loadFile(localHtml);
+    mainWindow.loadFile(localHtml, qs ? { query } : undefined);
   }
 }
 
-export function createMainWindow(options?: { theme?: ThemeId; autoLoad?: boolean }): BrowserWindow {
+export function createMainWindow(options?: {
+  theme?: ThemeId;
+  sidebarCollapsed?: boolean;
+  autoLoad?: boolean;
+}): BrowserWindow {
   const themeKey = options?.theme || 'dark';
   const backgroundColor = THEME_BG_COLORS[themeKey] || '#121316';
 
@@ -70,7 +87,7 @@ export function createMainWindow(options?: { theme?: ThemeId; autoLoad?: boolean
   });
 
   if (options?.autoLoad !== false) {
-    loadMainWindow(mainWindow);
+    loadMainWindow(mainWindow, options);
   }
 
   return mainWindow;

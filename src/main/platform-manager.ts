@@ -790,7 +790,7 @@ export class PlatformManager {
 
       this.ensureView(platform, !options?.skipHomeLoad);
       this.saveSplitConfig();
-      this.updateViewPlacement();
+      this.updateViewPlacement(options?.skipHomeLoad ? { skipHomeFor: platform } : undefined);
       this.emitNavState();
       this.emitSplitConfig();
       return true;
@@ -799,7 +799,7 @@ export class PlatformManager {
     this.activePlatform = platform;
     this.ensureView(platform, !options?.skipHomeLoad);
     this.storageManager.updateSettings({ lastPlatform: platform });
-    this.updateViewPlacement();
+    this.updateViewPlacement(options?.skipHomeLoad ? { skipHomeFor: platform } : undefined);
     this.emitNavState();
 
     const view = this.platformViews.getRaw(platform);
@@ -830,7 +830,7 @@ export class PlatformManager {
     }
   }
 
-  public updateViewPlacement(): void {
+  public updateViewPlacement(options?: { skipHomeFor?: PlatformId }): void {
     if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
 
     const contentView = this.mainWindow.contentView;
@@ -907,7 +907,8 @@ export class PlatformManager {
 
     // 4. Single platform mode
     if (this.layoutMode === 'single') {
-      this.ensureView(this.activePlatform, !this.bootstrappingDeferred);
+      const shouldLoadHome = !this.bootstrappingDeferred && options?.skipHomeFor !== this.activePlatform;
+      this.ensureView(this.activePlatform, shouldLoadHome);
       for (const [p, view] of this.platformViews.entries()) {
         if (p === this.activePlatform) {
           view.webContents.setAudioMuted(false);
@@ -949,7 +950,8 @@ export class PlatformManager {
 
     // Position and configure visible panes
     for (const pane of visiblePanes) {
-      const view = this.ensureView(pane.platform, !this.bootstrappingDeferred);
+      const shouldLoadHome = !this.bootstrappingDeferred && options?.skipHomeFor !== pane.platform;
+      const view = this.ensureView(pane.platform, shouldLoadHome);
       if (!view) continue;
 
       const isFocused = pane.platform === effectivePlatform;
