@@ -30,6 +30,9 @@ const DEFAULT_SETTINGS: AppSettings = {
 export class StorageManager {
   private filePath: string;
   private data: TriVideoStorageData;
+  private saveGeneration: number = 0;
+  private pendingSaveTimer: NodeJS.Timeout | null = null;
+  private isDirty: boolean = false;
 
   constructor(customPath?: string) {
     if (customPath) {
@@ -157,16 +160,71 @@ export class StorageManager {
   }
 
   private saveData(): void {
+    this.saveGeneration++;
+    if (this.pendingSaveTimer) {
+      clearTimeout(this.pendingSaveTimer);
+      this.pendingSaveTimer = null;
+    }
+    this.isDirty = false;
     try {
       const dir = path.dirname(this.filePath);
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
       const tmpPath = `${this.filePath}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(this.data, null, 2), 'utf-8');
+      fs.writeFileSync(tmpPath, JSON.stringify(this.data), 'utf-8');
       fs.renameSync(tmpPath, this.filePath);
     } catch (err) {
       console.error('[StorageManager] Failed to save data:', err);
+    }
+  }
+
+  private scheduleSaveData(delayMs: number = 400): void {
+    const gen = ++this.saveGeneration;
+    this.isDirty = true;
+    if (this.pendingSaveTimer) {
+      clearTimeout(this.pendingSaveTimer);
+    }
+    this.pendingSaveTimer = setTimeout(() => {
+      this.pendingSaveTimer = null;
+      if (gen !== this.saveGeneration) return;
+      try {
+        const dir = path.dirname(this.filePath);
+        if (!fs.existsSync(dir)) {
+          fs.mkdirSync(dir, { recursive: true });
+        }
+        const serialized = JSON.stringify(this.data);
+        const asyncTmpPath = `${this.filePath}.async.${gen}.tmp`;
+        fs.promises
+          .writeFile(asyncTmpPath, serialized, 'utf-8')
+          .then(() => {
+            if (gen !== this.saveGeneration) {
+              fs.unlink(asyncTmpPath, () => {});
+              return;
+            }
+            fs.renameSync(asyncTmpPath, this.filePath);
+            this.isDirty = false;
+          })
+          .catch((err) => {
+            fs.unlink(asyncTmpPath, () => {});
+            console.error('[StorageManager] Failed async save data:', err);
+          });
+      } catch (err) {
+        console.error('[StorageManager] Failed to schedule save data:', err);
+      }
+    }, delayMs);
+    if (typeof this.pendingSaveTimer.unref === 'function') {
+      this.pendingSaveTimer.unref();
+    }
+  }
+
+  public flushSync(): void {
+    if (this.pendingSaveTimer) {
+      clearTimeout(this.pendingSaveTimer);
+      this.pendingSaveTimer = null;
+    }
+    if (this.isDirty) {
+      this.saveData();
     }
   }
 
@@ -221,7 +279,7 @@ export class StorageManager {
     if (this.data.history.length > 200) {
       this.data.history = this.data.history.slice(0, 200);
     }
-    this.saveData();
+    this.scheduleSaveData();
   }
 
   public removeHistoryItem(id: string): boolean {
@@ -242,6 +300,14 @@ export class StorageManager {
   // Settings
   public getSettings(): AppSettings {
     return { ...this.data.settings };
+  }
+
+  public getBootstrapSettings(): AppSettings {
+    const s = { ...this.data.settings };
+    if (!s.customBgEnabled && s.customBgImage && s.customBgImage.length > 512) {
+      s.customBgImage = '';
+    }
+    return s;
   }
 
   public updateSettings(partial: Partial<AppSettings>): AppSettings {

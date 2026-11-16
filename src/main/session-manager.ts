@@ -7,47 +7,58 @@ const CHROME_USER_AGENT =
 
 export class SessionManager {
   private sessions: Map<PlatformId, Session> = new Map();
+  private sessionCreatedCallbacks: Array<(platform: PlatformId, ses: Session) => void> = [];
 
   constructor() {
-    this.initSessions();
+    // Lazy initialization: sessions are opened on-demand per platform in getSession()
+    // so unused persistent Chromium partitions do not slow down startup.
   }
 
-  private initSessions(): void {
-    const platforms = Object.keys(PLATFORM_CONFIGS) as PlatformId[];
+  public onSessionCreated(cb: (platform: PlatformId, ses: Session) => void): void {
+    this.sessionCreatedCallbacks.push(cb);
+  }
 
-    for (const p of platforms) {
-      const partitionName = `persist:${p}`;
-      const ses = session.fromPartition(partitionName, { cache: true });
+  public getInitializedSessions(): Array<[PlatformId, Session]> {
+    return Array.from(this.sessions.entries());
+  }
 
-      // Apply standard modern Chrome user agent
-      ses.setUserAgent(CHROME_USER_AGENT);
+  private createAndConfigureSession(platform: PlatformId): Session {
+    const partitionName = `persist:${platform}`;
+    const ses = session.fromPartition(partitionName, { cache: true });
 
-      // Handle permissions safely
-      ses.setPermissionRequestHandler((webContents, permission, callback) => {
-        const allowedPermissions = ['media', 'mediaKeySystem', 'fullscreen'];
-        if (allowedPermissions.includes(permission)) {
-          callback(true);
-        } else {
-          callback(false);
-        }
-      });
+    // Apply standard modern Chrome user agent
+    ses.setUserAgent(CHROME_USER_AGENT);
 
-      // Filter unwanted popups and downloads
-      ses.on('will-download', (event, item) => {
-        // Allow user downloads
-        console.log(`[${p}] Download requested: ${item.getFilename()}`);
-      });
+    // Handle permissions safely
+    ses.setPermissionRequestHandler((_webContents, permission, callback) => {
+      const allowedPermissions = ['media', 'mediaKeySystem', 'fullscreen'];
+      if (allowedPermissions.includes(permission)) {
+        callback(true);
+      } else {
+        callback(false);
+      }
+    });
 
-      this.sessions.set(p, ses);
+    // Filter unwanted popups and downloads
+    ses.on('will-download', (_event, item) => {
+      console.log(`[${platform}] Download requested: ${item.getFilename()}`);
+    });
+
+    this.sessions.set(platform, ses);
+    for (const cb of this.sessionCreatedCallbacks) {
+      try {
+        cb(platform, ses);
+      } catch {
+        // ignore listener errors
+      }
     }
+    return ses;
   }
 
   public getSession(platform: PlatformId): Session {
     let ses = this.sessions.get(platform);
     if (!ses) {
-      ses = session.fromPartition(`persist:${platform}`, { cache: true });
-      ses.setUserAgent(CHROME_USER_AGENT);
-      this.sessions.set(platform, ses);
+      ses = this.createAndConfigureSession(platform);
     }
     return ses;
   }
@@ -141,8 +152,10 @@ export class SessionManager {
   }
 
   public async clearAllCache(): Promise<void> {
-    for (const [platform, ses] of this.sessions.entries()) {
+    const platforms = Object.keys(PLATFORM_CONFIGS) as PlatformId[];
+    for (const platform of platforms) {
       try {
+        const ses = this.getSession(platform);
         await ses.clearCache();
         console.log(`[SessionManager] Cleared cache for ${platform}`);
       } catch (err) {

@@ -528,6 +528,7 @@ export class MediaDownloader {
   private minManualIntervalMs: number;
   private lastManualTriggerAt: number = 0;
   private sniffedStreams: Map<PlatformId, SniffedStreamRecord[]> = new Map();
+  private attachedSnifferPlatforms: Set<PlatformId> = new Set();
 
   constructor(
     mainWindow: BrowserWindow,
@@ -553,9 +554,36 @@ export class MediaDownloader {
     const platforms = Object.keys(PLATFORM_CONFIGS) as PlatformId[];
     for (const p of platforms) {
       this.sniffedStreams.set(p, []);
+    }
+
+    const sessionMgrAny = this.sessionManager as any;
+    if (
+      sessionMgrAny &&
+      typeof sessionMgrAny.onSessionCreated === 'function' &&
+      typeof sessionMgrAny.getInitializedSessions === 'function'
+    ) {
+      for (const [p, ses] of sessionMgrAny.getInitializedSessions() as Array<[PlatformId, Session]>) {
+        if (!this.attachedSnifferPlatforms.has(p)) {
+          this.attachedSnifferPlatforms.add(p);
+          this.attachSessionSniffer(p, ses);
+        }
+      }
+      sessionMgrAny.onSessionCreated((p: PlatformId, ses: Session) => {
+        if (!this.attachedSnifferPlatforms.has(p)) {
+          this.attachedSnifferPlatforms.add(p);
+          this.attachSessionSniffer(p, ses);
+        }
+      });
+      return;
+    }
+
+    for (const p of platforms) {
       try {
         const ses = this.sessionManager.getSession(p);
-        this.attachSessionSniffer(p, ses);
+        if (!this.attachedSnifferPlatforms.has(p)) {
+          this.attachedSnifferPlatforms.add(p);
+          this.attachSessionSniffer(p, ses);
+        }
       } catch {
         // Ignore if session is mocked in unit tests
       }

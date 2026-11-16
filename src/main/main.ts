@@ -1,21 +1,20 @@
 import { app, BrowserWindow } from 'electron';
-import { createMainWindow } from './window';
-import { SessionManager } from './session-manager';
-import { StorageManager } from './storage';
-import { PlatformManager } from './platform-manager';
-import { registerIpcHandlers } from './ipc-handlers';
-import { setupSecurityPolicies } from './security';
+import type { StorageManager } from './storage';
+import type { SessionManager } from './session-manager';
+import type { PlatformManager } from './platform-manager';
 
 let mainWindow: BrowserWindow | null = null;
 let platformManager: PlatformManager | null = null;
 let sessionManager: SessionManager | null = null;
 let storageManager: StorageManager | null = null;
 
-// Single instance lock
+// Single instance lock first: second instances exit immediately before loading heavy modules
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
 } else {
+  const { setupSecurityPolicies } = require('./security') as typeof import('./security');
+
   app.on('second-instance', () => {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
@@ -26,24 +25,64 @@ if (!gotTheLock) {
   // Apply security policies early
   setupSecurityPolicies();
 
-  app.whenReady().then(() => {
-    storageManager = new StorageManager();
-    sessionManager = new SessionManager();
-    mainWindow = createMainWindow();
-    platformManager = new PlatformManager(mainWindow, sessionManager, storageManager);
+  const createAppSession = (): void => {
+    const { StorageManager: StorageCls } = require('./storage') as typeof import('./storage');
+    const { SessionManager: SessionCls } = require('./session-manager') as typeof import('./session-manager');
+    const { createMainWindow, loadMainWindow } = require('./window') as typeof import('./window');
+    const { PlatformManager: PlatformCls } = require('./platform-manager') as typeof import('./platform-manager');
+    const { registerIpcHandlers } = require('./ipc-handlers') as typeof import('./ipc-handlers');
 
-    registerIpcHandlers(mainWindow, platformManager, sessionManager, storageManager);
+    if (!storageManager) storageManager = new StorageCls();
+    if (!sessionManager) sessionManager = new SessionCls();
+
+    const initialSettings = storageManager.getSettings();
+    mainWindow = createMainWindow({ theme: initialSettings.theme, autoLoad: false });
+    platformManager = new PlatformCls(mainWindow, sessionManager, storageManager, {
+      deferInitialLoad: true,
+    });
+
+    const { ensureMediaDownloader } = registerIpcHandlers(
+      mainWindow,
+      platformManager,
+      sessionManager,
+      storageManager
+    );
+
+    // Load renderer UI first with IPC handlers already registered
+    loadMainWindow(mainWindow);
+
+    // Start active platform view load once UI shell DOM is ready (zero startup contention)
+    let startedInitialPlatformLoad = false;
+    const startInitialPlatformLoad = () => {
+      if (startedInitialPlatformLoad) return;
+      startedInitialPlatformLoad = true;
+      ensureMediaDownloader();
+      platformManager?.loadInitialViews();
+    };
+
+    mainWindow.webContents.once('dom-ready', startInitialPlatformLoad);
+    const fallbackTimer = setTimeout(startInitialPlatformLoad, 450);
+    if (typeof fallbackTimer.unref === 'function') {
+      fallbackTimer.unref();
+    }
+  };
+
+  app.whenReady().then(() => {
+    createAppSession();
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
-        mainWindow = createMainWindow();
-        platformManager = new PlatformManager(mainWindow, sessionManager!, storageManager!);
-        registerIpcHandlers(mainWindow, platformManager, sessionManager!, storageManager!);
+        createAppSession();
       }
     });
   });
 
+  app.on('before-quit', () => {
+    storageManager?.flushSync();
+  });
+
   app.on('window-all-closed', () => {
+    storageManager?.flushSync();
     if (platformManager) {
       platformManager.destroy();
     }

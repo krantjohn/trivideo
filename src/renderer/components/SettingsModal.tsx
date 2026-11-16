@@ -58,10 +58,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [customUrlInput, setCustomUrlInput] = useState('');
 
   useEffect(() => {
+    if (!isOpen) return;
     triVideoService.getAppVersion().then((v) => {
       if (v) setCurrentVersion(v);
     }).catch(() => {});
-  }, []);
+  }, [isOpen]);
 
   const ALL_PLATFORMS: { id: PlatformId; name: string; englishName: string; brandColor: string; icon: React.ReactNode; desc: string }[] = [
     { id: 'bilibili', name: '哔哩哔哩', englishName: 'Bilibili', brandColor: '#00AEEC', icon: <Tv size={18} />, desc: '番剧动漫与UP主创作社区' },

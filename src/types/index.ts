@@ -143,7 +143,15 @@ export interface ContentBounds {
   height: number;
 }
 
+export interface AppBootstrapState {
+  platforms: PlatformConfig[];
+  settings: AppSettings;
+  isMaximized: boolean;
+  splitConfig: SplitConfig;
+}
+
 export interface ElectronAPI {
+  getBootstrapState?: () => Promise<AppBootstrapState>;
   // Platform & View Management
   switchPlatform: (platform: PlatformId) => Promise<boolean>;
   getPlatforms: () => Promise<PlatformConfig[]>;

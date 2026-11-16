@@ -16,14 +16,37 @@ import {
   PaneInfo,
 } from '../types';
 
+class LazyPlatformViewsMap extends Map<PlatformId, WebContentsView> {
+  private resolver: (platform: PlatformId) => WebContentsView | undefined;
+
+  constructor(resolver: (platform: PlatformId) => WebContentsView | undefined) {
+    super();
+    this.resolver = resolver;
+  }
+
+  public getRaw(key: PlatformId): WebContentsView | undefined {
+    return super.get(key);
+  }
+
+  public override get(key: PlatformId): WebContentsView | undefined {
+    const existing = super.get(key);
+    if (existing) return existing;
+    return this.resolver(key);
+  }
+}
+
 export class PlatformManager {
   private mainWindow: BrowserWindow;
   private sessionManager: SessionManager;
   private storageManager: StorageManager;
   private activePlatform: PlatformId = 'bilibili';
   private viewMode: ViewMode = 'platform';
-  private platformViews: Map<PlatformId, WebContentsView> = new Map();
-  private currentBounds: ContentBounds = { x: 240, y: 102, width: 1200, height: 798 };
+  private platformViews: LazyPlatformViewsMap;
+  private loadedInitialUrl: Set<PlatformId> = new Set();
+  private bootstrappingDeferred: boolean = false;
+  private lastAdaptiveZoom: Map<PlatformId, number> = new Map();
+  private lastBiliWidth: number = -1;
+  private currentBounds: ContentBounds = { x: 240, y: 56, width: 1200, height: 844 };
   private onNavChangeCallback?: (state: NavigationState) => void;
   private navErrors: Map<PlatformId, { errorCode: number; errorDescription: string }> = new Map();
   private platformViewVisible: boolean = true;
@@ -47,9 +70,9 @@ export class PlatformManager {
   private splitRatio: number = 0.5;
   private horizontalRatio: number = 0.5;
 
-  private singleBounds: ContentBounds = { x: 240, y: 102, width: 1200, height: 798 };
-  private leftBounds: ContentBounds = { x: 240, y: 138, width: 595, height: 762 };
-  private rightBounds: ContentBounds = { x: 845, y: 138, width: 595, height: 762 };
+  private singleBounds: ContentBounds = { x: 240, y: 56, width: 1200, height: 844 };
+  private leftBounds: ContentBounds = { x: 240, y: 94, width: 595, height: 806 };
+  private rightBounds: ContentBounds = { x: 845, y: 94, width: 595, height: 806 };
   private paneBounds: Map<string, ContentBounds> = new Map();
 
   private preFullscreenLayoutMode: LayoutMode = 'single';
@@ -59,13 +82,20 @@ export class PlatformManager {
   constructor(
     mainWindow: BrowserWindow,
     sessionManager: SessionManager,
-    storageManager: StorageManager
+    storageManager: StorageManager,
+    options?: { deferInitialLoad?: boolean }
   ) {
     this.mainWindow = mainWindow;
     this.sessionManager = sessionManager;
     this.storageManager = storageManager;
+    this.bootstrappingDeferred = Boolean(options?.deferInitialLoad);
+    this.platformViews = new LazyPlatformViewsMap((p) => this.createViewIfValid(p));
 
     const savedSettings = this.storageManager.getSettings();
+    if (savedSettings.sidebarCollapsed) {
+      this.singleBounds = { x: 68, y: 56, width: 1372, height: 844 };
+      this.currentBounds = { ...this.singleBounds };
+    }
     if (savedSettings.enabledPlatformIds && savedSettings.enabledPlatformIds.length > 0) {
       this.enabledPlatformIds = [...savedSettings.enabledPlatformIds];
     }
@@ -194,34 +224,82 @@ export class PlatformManager {
     return target ? target.platform : (visible[0]?.platform || this.activePlatform);
   }
 
-  private initViews(): void {
-    const platforms = Object.keys(PLATFORM_CONFIGS) as PlatformId[];
+  private createViewIfValid(platform: PlatformId): WebContentsView | undefined {
+    const config = PLATFORM_CONFIGS[platform];
+    if (!config) return undefined;
 
-    for (const p of platforms) {
-      const config = PLATFORM_CONFIGS[p];
-      const ses = this.sessionManager.getSession(p);
+    const existing = this.platformViews.getRaw(platform);
+    if (existing) return existing;
 
-      const view = new WebContentsView({
-        webPreferences: {
-          session: ses,
-          contextIsolation: true,
-          nodeIntegration: false,
-          sandbox: true,
-          webSecurity: true,
-          allowRunningInsecureContent: false,
-        },
+    const ses = this.sessionManager.getSession(platform);
+
+    const view = new WebContentsView({
+      webPreferences: {
+        session: ses,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webSecurity: true,
+        allowRunningInsecureContent: false,
+        spellcheck: false,
+      },
+    });
+
+    // Hook navigation and safety events
+    this.setupViewEvents(platform, view);
+
+    this.platformViews.set(platform, view);
+    return view;
+  }
+
+  private ensureView(platform: PlatformId, loadHomeIfNeeded: boolean): WebContentsView | undefined {
+    const view = this.createViewIfValid(platform);
+    if (!view) return undefined;
+
+    if (loadHomeIfNeeded && !this.loadedInitialUrl.has(platform)) {
+      this.loadedInitialUrl.add(platform);
+      const config = PLATFORM_CONFIGS[platform];
+      view.webContents.loadURL(config.homeUrl).catch((err: any) => {
+        if (err?.code !== 'ERR_ABORTED' && err?.errno !== -3) {
+          console.warn(`[PlatformManager] Initial load failed for ${platform}:`, err.message);
+        }
       });
-
-      // Hook navigation and safety events
-      this.setupViewEvents(p, view);
-
-      // Load home URL
-      view.webContents.loadURL(config.homeUrl).catch((err) => {
-        console.warn(`[PlatformManager] Initial load failed for ${p}:`, err.message);
-      });
-
-      this.platformViews.set(p, view);
     }
+
+    return view;
+  }
+
+  private initViews(): void {
+    if (!this.platformViewVisible) {
+      // Onboarding / hidden mode: defer creating heavy WebContentsViews until setup completes
+      return;
+    }
+
+    const initialPlatforms =
+      this.layoutMode === 'single'
+        ? [this.activePlatform]
+        : this.getVisiblePanes().map((p) => p.platform);
+
+    for (const p of initialPlatforms) {
+      this.ensureView(p, !this.bootstrappingDeferred);
+    }
+  }
+
+  public loadInitialViews(): void {
+    this.bootstrappingDeferred = false;
+    if (!this.platformViewVisible) {
+      return;
+    }
+
+    const initialPlatforms =
+      this.layoutMode === 'single'
+        ? [this.activePlatform]
+        : this.getVisiblePanes().map((p) => p.platform);
+
+    for (const p of initialPlatforms) {
+      this.ensureView(p, true);
+    }
+    this.updateViewPlacement();
   }
 
   private setupWindowListeners(): void {
@@ -230,7 +308,7 @@ export class PlatformManager {
     this.mainWindow.on('blur', () => {
       const settings = this.storageManager.getSettings();
       if (settings.muteOnBackground) {
-        const activeView = this.platformViews.get(this.activePlatform);
+        const activeView = this.platformViews.getRaw(this.activePlatform);
         if (activeView) {
           activeView.webContents.setAudioMuted(true);
         }
@@ -239,7 +317,7 @@ export class PlatformManager {
 
     this.mainWindow.on('focus', () => {
       if (this.viewMode === 'platform') {
-        const activeView = this.platformViews.get(this.activePlatform);
+        const activeView = this.platformViews.getRaw(this.activePlatform);
         if (activeView) {
           activeView.webContents.setAudioMuted(false);
         }
@@ -397,7 +475,7 @@ export class PlatformManager {
           `).catch(() => {});
         }
         const b = this.getPlatformBounds(platform);
-        this.applyAdaptiveZoom('bilibili', b.width);
+        this.applyAdaptiveZoom('bilibili', b.width, true);
       };
 
       wc.on('dom-ready', injectBiliStyles);
@@ -434,7 +512,7 @@ export class PlatformManager {
   private emitNavState(): void {
     if (!this.onNavChangeCallback) return;
     const effective = this.getEffectivePlatform();
-    const view = this.platformViews.get(effective);
+    const view = this.platformViews.getRaw(effective);
     if (!view) return;
 
     const wc = view.webContents;
@@ -455,14 +533,15 @@ export class PlatformManager {
 
   public getNavigationState(): NavigationState {
     const effective = this.getEffectivePlatform();
-    const view = this.platformViews.get(effective);
+    const view = this.platformViews.getRaw(effective);
     if (!view) {
+      const cfg = PLATFORM_CONFIGS[effective];
       return {
         canGoBack: false,
         canGoForward: false,
         isLoading: false,
-        currentUrl: '',
-        title: '',
+        currentUrl: cfg ? cfg.homeUrl : '',
+        title: cfg ? cfg.name : '',
       };
     }
     const wc = view.webContents;
@@ -517,6 +596,7 @@ export class PlatformManager {
     if (mode === 'triple' && this.enabledPlatformIds.length < 3) return false;
     if (mode === 'quad' && this.enabledPlatformIds.length < 4) return false;
 
+    this.bootstrappingDeferred = false;
     this.layoutMode = mode;
     this.ensureValidPanes();
 
@@ -564,6 +644,7 @@ export class PlatformManager {
     if (!PLATFORM_CONFIGS[platform]) return false;
     if (!this.enabledPlatformIds.includes(platform)) return false;
 
+    this.bootstrappingDeferred = false;
     let resolvedId = paneId;
     if (paneId === 'left') resolvedId = 'pane-1';
     else if (paneId === 'right') resolvedId = 'pane-2';
@@ -587,6 +668,7 @@ export class PlatformManager {
     this.focusedPaneId = resolvedId;
     this.focusedPane = (resolvedId === 'pane-1' ? 'left' : resolvedId === 'pane-2' ? 'right' : resolvedId) as PaneId;
 
+    this.ensureView(platform, true);
     this.saveSplitConfig();
     this.updateViewPlacement();
     this.emitNavState();
@@ -680,10 +762,11 @@ export class PlatformManager {
     });
   }
 
-  public switchPlatform(platform: PlatformId): boolean {
+  public switchPlatform(platform: PlatformId, options?: { skipHomeLoad?: boolean }): boolean {
     if (!PLATFORM_CONFIGS[platform]) return false;
     if (!this.enabledPlatformIds.includes(platform)) return false;
 
+    this.bootstrappingDeferred = false;
     if (this.isFullscreen) {
       this.exitFullScreen();
     }
@@ -705,6 +788,7 @@ export class PlatformManager {
       if (target.id === 'pane-1') this.leftPlatform = platform;
       if (target.id === 'pane-2') this.rightPlatform = platform;
 
+      this.ensureView(platform, !options?.skipHomeLoad);
       this.saveSplitConfig();
       this.updateViewPlacement();
       this.emitNavState();
@@ -713,12 +797,13 @@ export class PlatformManager {
     }
 
     this.activePlatform = platform;
+    this.ensureView(platform, !options?.skipHomeLoad);
     this.storageManager.updateSettings({ lastPlatform: platform });
     this.updateViewPlacement();
     this.emitNavState();
 
-    const view = this.platformViews.get(platform);
-    if (view) {
+    const view = this.platformViews.getRaw(platform);
+    if (view && this.loadedInitialUrl.has(platform)) {
       const url = view.webContents.getURL();
       const title = view.webContents.getTitle();
       if (url && !url.startsWith('about:') && !url.startsWith('chrome:')) {
@@ -822,6 +907,7 @@ export class PlatformManager {
 
     // 4. Single platform mode
     if (this.layoutMode === 'single') {
+      this.ensureView(this.activePlatform, !this.bootstrappingDeferred);
       for (const [p, view] of this.platformViews.entries()) {
         if (p === this.activePlatform) {
           view.webContents.setAudioMuted(false);
@@ -839,11 +925,12 @@ export class PlatformManager {
           });
           this.applyAdaptiveZoom(p, this.singleBounds.width);
         } else {
+          const wasAttached = contentView.children.includes(view);
           view.webContents.setAudioMuted(true);
-          view.webContents.executeJavaScript(
-            'try { document.querySelectorAll("video, audio").forEach(el => el.pause()); } catch(e){}'
-          ).catch(() => {});
-          if (contentView.children.includes(view)) {
+          if (wasAttached) {
+            view.webContents.executeJavaScript(
+              'try { document.querySelectorAll("video, audio").forEach(el => el.pause()); } catch(e){}'
+            ).catch(() => {});
             contentView.removeChildView(view);
           }
           if (typeof (view as any).setVisible === 'function') {
@@ -862,7 +949,7 @@ export class PlatformManager {
 
     // Position and configure visible panes
     for (const pane of visiblePanes) {
-      const view = this.platformViews.get(pane.platform);
+      const view = this.ensureView(pane.platform, !this.bootstrappingDeferred);
       if (!view) continue;
 
       const isFocused = pane.platform === effectivePlatform;
@@ -894,11 +981,12 @@ export class PlatformManager {
     // Detach and pause views not present in active layout
     for (const [p, view] of this.platformViews.entries()) {
       if (!visiblePlatformSet.has(p)) {
+        const wasAttached = contentView.children.includes(view);
         view.webContents.setAudioMuted(true);
-        view.webContents.executeJavaScript(
-          'try { document.querySelectorAll("video, audio").forEach(el => el.pause()); } catch(e){}'
-        ).catch(() => {});
-        if (contentView.children.includes(view)) {
+        if (wasAttached) {
+          view.webContents.executeJavaScript(
+            'try { document.querySelectorAll("video, audio").forEach(el => el.pause()); } catch(e){}'
+          ).catch(() => {});
           contentView.removeChildView(view);
         }
         if (typeof (view as any).setVisible === 'function') {
@@ -961,12 +1049,23 @@ export class PlatformManager {
     return 1.0;
   }
 
-  public applyAdaptiveZoom(platform: PlatformId, width: number): void {
-    const view = this.platformViews.get(platform);
+  public applyAdaptiveZoom(platform: PlatformId, width: number, force: boolean = false): void {
+    const view = this.platformViews.getRaw(platform);
     if (!view || !view.webContents) return;
     if (typeof (view.webContents as any).setZoomFactor !== 'function') return;
 
     const factor = PlatformManager.calculateAdaptiveZoomFactor(platform, width);
+    const prevFactor = this.lastAdaptiveZoom.get(platform);
+    const roundedWidth = Math.round(width);
+    if (!force && prevFactor === factor && (platform !== 'bilibili' || this.lastBiliWidth === roundedWidth)) {
+      return;
+    }
+
+    this.lastAdaptiveZoom.set(platform, factor);
+    if (platform === 'bilibili') {
+      this.lastBiliWidth = roundedWidth;
+    }
+
     try {
       (view.webContents as any).setZoomFactor(factor);
     } catch {}
@@ -979,7 +1078,7 @@ export class PlatformManager {
   }
 
   public getPlatformZoomFactor(platform: PlatformId): number {
-    const view = this.platformViews.get(platform);
+    const view = this.platformViews.getRaw(platform);
     if (!view || !view.webContents || typeof (view.webContents as any).getZoomFactor !== 'function') {
       return 1.0;
     }
@@ -992,6 +1091,9 @@ export class PlatformManager {
 
   // Visibility and Fullscreen Controls
   public setPlatformViewVisible(visible: boolean): void {
+    if (visible) {
+      this.bootstrappingDeferred = false;
+    }
     if (this.platformViewVisible === visible) return;
     this.platformViewVisible = visible;
     this.updateViewPlacement();
@@ -1073,7 +1175,7 @@ export class PlatformManager {
   public exitFullScreen(): void {
     if (!this.isFullscreen) return;
     const target = this.fullscreenPlatform || this.getEffectivePlatform();
-    const view = this.platformViews.get(target);
+    const view = this.platformViews.getRaw(target);
     if (view && !view.webContents.isDestroyed()) {
       view.webContents.executeJavaScript(
         'if (document.fullscreenElement) { document.exitFullscreen().catch(() => {}); }'
@@ -1221,6 +1323,7 @@ export class PlatformManager {
     const cleanQuery = trimmed.slice(0, 200);
     const encoded = encodeURIComponent(cleanQuery);
 
+    this.bootstrappingDeferred = false;
     const configs = Object.values(PLATFORM_CONFIGS).filter((c) =>
       this.enabledPlatformIds.includes(c.id)
     );
@@ -1250,6 +1353,7 @@ export class PlatformManager {
 
       try {
         this.navErrors.delete(pid);
+        this.loadedInitialUrl.add(pid);
         // Directly navigate the platform view's webContents without modifying activePlatform
         view.webContents.loadURL(searchUrl).catch((err: any) => {
           if (err?.code !== 'ERR_ABORTED' && err?.errno !== -3) {
@@ -1264,7 +1368,7 @@ export class PlatformManager {
     }
 
     // Update nav state for active view
-    const activeView = this.platformViews.get(this.activePlatform);
+    const activeView = this.platformViews.getRaw(this.activePlatform);
     if (activeView && !activeView.webContents.isDestroyed()) {
       this.emitNavState();
     }
@@ -1279,16 +1383,18 @@ export class PlatformManager {
 
   // Navigation commands for active platform / focused pane
   public navigate(url: string): void {
+    this.bootstrappingDeferred = false;
     const target = this.getEffectivePlatform();
-    const view = this.platformViews.get(target);
+    const view = this.ensureView(target, false);
     if (view) {
+      this.loadedInitialUrl.add(target);
       view.webContents.loadURL(url);
     }
   }
 
   public goBack(): void {
     const target = this.getEffectivePlatform();
-    const view = this.platformViews.get(target);
+    const view = this.platformViews.getRaw(target);
     if (view && view.webContents.canGoBack()) {
       view.webContents.goBack();
     }
@@ -1296,7 +1402,7 @@ export class PlatformManager {
 
   public goForward(): void {
     const target = this.getEffectivePlatform();
-    const view = this.platformViews.get(target);
+    const view = this.platformViews.getRaw(target);
     if (view && view.webContents.canGoForward()) {
       view.webContents.goForward();
     }
@@ -1304,7 +1410,7 @@ export class PlatformManager {
 
   public reload(): void {
     const target = this.getEffectivePlatform();
-    const view = this.platformViews.get(target);
+    const view = this.platformViews.getRaw(target);
     if (view) {
       this.navErrors.delete(target);
       view.webContents.reload();
@@ -1313,7 +1419,7 @@ export class PlatformManager {
 
   public stopLoading(): void {
     const target = this.getEffectivePlatform();
-    const view = this.platformViews.get(target);
+    const view = this.platformViews.getRaw(target);
     if (view) {
       view.webContents.stop();
     }

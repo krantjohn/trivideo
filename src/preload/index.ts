@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import {
   ElectronAPI,
+  AppBootstrapState,
   PlatformId,
   ViewMode,
   ContentBounds,
@@ -17,7 +18,20 @@ import {
   MediaDownloadTask,
 } from '../types';
 
+// Kick off single-roundtrip bootstrap IPC immediately while renderer bundle parses
+let initialBootstrapPromise: Promise<AppBootstrapState | null> | null = ipcRenderer
+  .invoke('app:getBootstrap')
+  .catch(() => null);
+
 const api: ElectronAPI = {
+  getBootstrapState: () => {
+    if (initialBootstrapPromise) {
+      const p = initialBootstrapPromise;
+      initialBootstrapPromise = null;
+      return p.then((res) => res || ipcRenderer.invoke('app:getBootstrap'));
+    }
+    return ipcRenderer.invoke('app:getBootstrap');
+  },
   // Platform & View Management
   switchPlatform: (platform: PlatformId) => ipcRenderer.invoke('platform:switch', platform),
   getPlatforms: () => ipcRenderer.invoke('platform:getConfigs'),

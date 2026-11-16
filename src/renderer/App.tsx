@@ -1,12 +1,24 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, Suspense } from 'react';
 import { Download, RefreshCw, X, ArrowUpCircle } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { TopNav } from './components/TopNav';
-import { SettingsModal } from './components/SettingsModal';
-import { OnboardingModal } from './components/OnboardingModal';
-import { SplitView } from './components/SplitView';
-import { DownloadModal, DownloadProgressBar } from './components/DownloadModal';
 import { triVideoService } from './services/api';
+
+const SettingsModal = React.lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const OnboardingModal = React.lazy(() =>
+  import('./components/OnboardingModal').then((m) => ({ default: m.OnboardingModal }))
+);
+const SplitView = React.lazy(() =>
+  import('./components/SplitView').then((m) => ({ default: m.SplitView }))
+);
+const DownloadModal = React.lazy(() =>
+  import('./components/DownloadModal').then((m) => ({ default: m.DownloadModal }))
+);
+const DownloadProgressBar = React.lazy(() =>
+  import('./components/DownloadModal').then((m) => ({ default: m.DownloadProgressBar }))
+);
 import {
   PlatformId,
   PlatformConfig,
@@ -86,6 +98,9 @@ export const App: React.FC = () => {
   });
 
   const viewportRef = useRef<HTMLDivElement>(null);
+  const lastBoundsRef = useRef<{ x: number; y: number; width: number; height: number } | null>(null);
+  const lastViewVisibleRef = useRef<boolean | null>(null);
+  const bootstrapResolvedRef = useRef<boolean>(false);
 
   // Sync theme to root html element
   useEffect(() => {
@@ -94,7 +109,7 @@ export const App: React.FC = () => {
 
   // Sync custom background and frosted glass attributes to root html element
   useEffect(() => {
-    const activeBgUrl = resolveWallpaperUrl(settings.customBgImage);
+    const activeBgUrl = settings.customBgEnabled ? resolveWallpaperUrl(settings.customBgImage) : '';
     if (settings.customBgEnabled && activeBgUrl) {
       document.documentElement.setAttribute('data-custom-bg', 'true');
       document.documentElement.style.setProperty('--custom-bg-blur', `${settings.customBgBlur ?? 16}px`);
@@ -106,17 +121,35 @@ export const App: React.FC = () => {
     }
   }, [settings.customBgEnabled, settings.customBgImage, settings.customBgBlur, settings.customBgOpacity]);
 
-  // Initial load
+  // Initial load via single-roundtrip bootstrap IPC
   useEffect(() => {
     async function init() {
       try {
-        const [loadedPlatforms, loadedSettings, initialStatuses] =
-          await Promise.all([
+        let loadedPlatforms: PlatformConfig[] = [];
+        let loadedSettings: AppSettings | null = null;
+        let max = false;
+        let loadedSplit: SplitConfig | null = null;
+
+        if (triVideoService.getBootstrapState) {
+          const boot = await triVideoService.getBootstrapState();
+          loadedPlatforms = boot.platforms || [];
+          loadedSettings = boot.settings || null;
+          max = Boolean(boot.isMaximized);
+          loadedSplit = boot.splitConfig || null;
+        } else {
+          const [p, s, m, sp] = await Promise.all([
             triVideoService.getPlatforms(),
             triVideoService.getSettings(),
-            triVideoService.getSessionStatus(),
+            triVideoService.isMaximized(),
+            triVideoService.getSplitConfig(),
           ]);
+          loadedPlatforms = p;
+          loadedSettings = s;
+          max = m;
+          loadedSplit = sp;
+        }
 
+        bootstrapResolvedRef.current = true;
         setPlatforms(loadedPlatforms);
         if (loadedSettings) {
           setSettings(loadedSettings);
@@ -125,20 +158,16 @@ export const App: React.FC = () => {
           }
           setSidebarCollapsed(Boolean(loadedSettings.sidebarCollapsed));
           if (loadedSettings.platformSetupCompleted === false) {
+            lastViewVisibleRef.current = false;
             setIsWizardOpen(true);
+          } else {
+            lastViewVisibleRef.current = true;
           }
           if (loadedSettings.lastPlatform) {
             setActivePlatform(loadedSettings.lastPlatform);
           }
         }
-        if (initialStatuses) {
-          setSessionStatuses((prev) => ({ ...prev, ...initialStatuses }));
-        }
-
-        const max = await triVideoService.isMaximized();
         setIsMaximized(max);
-
-        const loadedSplit = await triVideoService.getSplitConfig();
         if (loadedSplit) {
           setSplitConfig(loadedSplit);
           setLayoutMode(loadedSplit.mode);
@@ -187,24 +216,58 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Polling session status every 15s to check login changes
+  // Load & poll session statuses + full settings only while Settings modal is open
   useEffect(() => {
-    const interval = setInterval(async () => {
+    if (!isSettingsOpen) return;
+    let active = true;
+
+    const refreshSettingsData = async () => {
       try {
-        const statuses = await triVideoService.getSessionStatus();
+        const [statuses, fullSettings] = await Promise.all([
+          triVideoService.getSessionStatus(),
+          triVideoService.getSettings(),
+        ]);
+        if (!active) return;
         if (statuses) {
           setSessionStatuses((prev) => ({ ...prev, ...statuses }));
         }
-      } catch (e) {
+        if (fullSettings) {
+          setSettings(fullSettings);
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    refreshSettingsData();
+    const interval = setInterval(async () => {
+      try {
+        const statuses = await triVideoService.getSessionStatus();
+        if (active && statuses) {
+          setSessionStatuses((prev) => ({ ...prev, ...statuses }));
+        }
+      } catch {
         // ignore
       }
     }, 15000);
-    return () => clearInterval(interval);
-  }, []);
+
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
+  }, [isSettingsOpen]);
 
   // Manage WebContentsView visibility when settings modal, wizard, download panel, or update prompt toggles
   useEffect(() => {
-    triVideoService.setPlatformViewVisible(!isSettingsOpen && !isWizardOpen && !isDownloadModalOpen && !isUpdatePromptOpen);
+    const visible = !isSettingsOpen && !isWizardOpen && !isDownloadModalOpen && !isUpdatePromptOpen;
+    if (!bootstrapResolvedRef.current && visible) {
+      return;
+    }
+    if (lastViewVisibleRef.current === visible) {
+      return;
+    }
+    lastViewVisibleRef.current = visible;
+    triVideoService.setPlatformViewVisible(visible);
   }, [isSettingsOpen, isWizardOpen, isDownloadModalOpen, isUpdatePromptOpen]);
 
   // Handle Escape key at app level when in fullscreen
@@ -224,6 +287,23 @@ export const App: React.FC = () => {
     if (isFullscreen) return;
     if (!viewportRef.current) return;
     const rect = viewportRef.current.getBoundingClientRect();
+    const next = {
+      x: Math.round(rect.x),
+      y: Math.round(rect.y),
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
+    };
+    const prev = lastBoundsRef.current;
+    if (
+      prev &&
+      prev.x === next.x &&
+      prev.y === next.y &&
+      prev.width === next.width &&
+      prev.height === next.height
+    ) {
+      return;
+    }
+    lastBoundsRef.current = next;
     triVideoService.setContentBounds({
       x: rect.x,
       y: rect.y,
@@ -251,7 +331,7 @@ export const App: React.FC = () => {
   }, [updateContentBounds, sidebarCollapsed, viewMode]);
 
   
-  // Auto check for updates on startup (bypassing caches)
+  // Auto check for updates after active platform finishes initial load (avoid startup contention)
   useEffect(() => {
     const timer = setTimeout(async () => {
       try {
@@ -263,7 +343,7 @@ export const App: React.FC = () => {
       } catch (err) {
         console.warn('[AutoUpdateCheck] Error checking update:', err);
       }
-    }, 1800);
+    }, 8000);
     return () => clearTimeout(timer);
   }, []);
 
@@ -595,7 +675,7 @@ export const App: React.FC = () => {
     downloadTask?.status === 'downloading' || downloadTask?.status === 'merging';
 
   const currentPlatformConfig = platforms.find((p) => p.id === activePlatform) || platforms[0];
-  const activeBgUrl = resolveWallpaperUrl(settings.customBgImage);
+  const activeBgUrl = settings.customBgEnabled ? resolveWallpaperUrl(settings.customBgImage) : '';
 
   return (
     <div className="app-container" style={{ position: 'relative' }}>
@@ -695,69 +775,81 @@ export const App: React.FC = () => {
         {/* Content Viewport */}
         <div ref={viewportRef} className="content-viewport">
           {viewMode === 'platform' && layoutMode !== 'single' && (
-            <SplitView
-              layoutMode={layoutMode}
-              splitConfig={splitConfig}
-              leftPlatform={splitConfig.leftPlatform}
-              rightPlatform={splitConfig.rightPlatform}
-              focusedPane={splitConfig.focusedPane}
-              splitRatio={splitConfig.splitRatio}
-              horizontalRatio={splitConfig.horizontalRatio}
-              platforms={visiblePlatforms}
-              onSetFocus={handleSetFocusPane}
-              onSelectPlatform={handleSplitSelectPlatform}
-              onRatioChange={handleSplitRatioChange}
-              onVerticalRatioChange={handleSplitRatioChange}
-              onHorizontalRatioChange={handleHorizontalRatioChange}
-              onBoundsChange={handleSplitBoundsChange}
-              onMultiBoundsChange={handleMultiBoundsChange}
-              onReloadPane={handleReloadPane}
-              onGoHomePane={handleGoHomePane}
-            />
+            <Suspense fallback={null}>
+              <SplitView
+                layoutMode={layoutMode}
+                splitConfig={splitConfig}
+                leftPlatform={splitConfig.leftPlatform}
+                rightPlatform={splitConfig.rightPlatform}
+                focusedPane={splitConfig.focusedPane}
+                splitRatio={splitConfig.splitRatio}
+                horizontalRatio={splitConfig.horizontalRatio}
+                platforms={visiblePlatforms}
+                onSetFocus={handleSetFocusPane}
+                onSelectPlatform={handleSplitSelectPlatform}
+                onRatioChange={handleSplitRatioChange}
+                onVerticalRatioChange={handleSplitRatioChange}
+                onHorizontalRatioChange={handleHorizontalRatioChange}
+                onBoundsChange={handleSplitBoundsChange}
+                onMultiBoundsChange={handleMultiBoundsChange}
+                onReloadPane={handleReloadPane}
+                onGoHomePane={handleGoHomePane}
+              />
+            </Suspense>
           )}
         </div>
 
         {/* Non-blocking Bottom Download Progress Bar (never covered by WebContentsView!) */}
         {downloadTask && !isDownloadModalOpen && (
-          <DownloadProgressBar
-            task={downloadTask}
-            onOpenFolder={() => handleOpenDownloadFolder(downloadTask.outputPath)}
-            onDismiss={() => setDownloadTask(null)}
-            compact
-          />
+          <Suspense fallback={null}>
+            <DownloadProgressBar
+              task={downloadTask}
+              onOpenFolder={() => handleOpenDownloadFolder(downloadTask.outputPath)}
+              onDismiss={() => setDownloadTask(null)}
+              compact
+            />
+          </Suspense>
         )}
       </div>
 
       {/* Single-Item Media Sniff & Download Options Modal */}
-      <DownloadModal
-        isOpen={isDownloadModalOpen}
-        onClose={() => setIsDownloadModalOpen(false)}
-        layoutMode={layoutMode}
-        splitConfig={splitConfig}
-        platforms={visiblePlatforms}
-        selectedPaneId={selectedDownloadPane}
-        onSelectPane={handleSelectDownloadPane}
-        sniffedInfo={sniffedMedia}
-        isSniffing={isSniffingMedia}
-        onRefreshSniff={handleSniffMedia}
-        binaryStatus={binaryStatus}
-        onInstallBinaries={handleInstallBinaries}
-        isInstallingBinaries={isInstallingBinaries}
-        activeTask={downloadTask}
-        onStartDownload={handleStartMediaDownload}
-        onOpenFolder={handleOpenDownloadFolder}
-      />
+      {isDownloadModalOpen && (
+        <Suspense fallback={null}>
+          <DownloadModal
+            isOpen={isDownloadModalOpen}
+            onClose={() => setIsDownloadModalOpen(false)}
+            layoutMode={layoutMode}
+            splitConfig={splitConfig}
+            platforms={visiblePlatforms}
+            selectedPaneId={selectedDownloadPane}
+            onSelectPane={handleSelectDownloadPane}
+            sniffedInfo={sniffedMedia}
+            isSniffing={isSniffingMedia}
+            onRefreshSniff={handleSniffMedia}
+            binaryStatus={binaryStatus}
+            onInstallBinaries={handleInstallBinaries}
+            isInstallingBinaries={isInstallingBinaries}
+            activeTask={downloadTask}
+            onStartDownload={handleStartMediaDownload}
+            onOpenFolder={handleOpenDownloadFolder}
+          />
+        </Suspense>
+      )}
 
       {/* Settings Modal */}
-      <SettingsModal
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        settings={settings}
-        onUpdateSettings={handleUpdateSettings}
-        sessionStatuses={sessionStatuses}
-        onClearSession={handleClearSession}
-        onClearAllCache={handleClearAllCache}
-      />
+      {isSettingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            isOpen={isSettingsOpen}
+            onClose={() => setIsSettingsOpen(false)}
+            settings={settings}
+            onUpdateSettings={handleUpdateSettings}
+            sessionStatuses={sessionStatuses}
+            onClearSession={handleClearSession}
+            onClearAllCache={handleClearAllCache}
+          />
+        </Suspense>
+      )}
 
 
       {/* Auto Update Prompt Dialog */}
@@ -955,11 +1047,15 @@ export const App: React.FC = () => {
       )}
 
       {/* First-launch Setup Wizard */}
-      <OnboardingModal
-        isOpen={isWizardOpen}
-        platforms={platforms}
-        onComplete={handleCompleteWizard}
-      />
+      {isWizardOpen && (
+        <Suspense fallback={null}>
+          <OnboardingModal
+            isOpen={isWizardOpen}
+            platforms={platforms}
+            onComplete={handleCompleteWizard}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

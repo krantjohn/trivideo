@@ -1,5 +1,6 @@
 import {
   ElectronAPI,
+  AppBootstrapState,
   PlatformId,
   PlatformConfig,
   ViewMode,
@@ -207,6 +208,23 @@ let mockHistory: HistoryItem[] = [
 ];
 
 export const triVideoService: ElectronAPI = {
+  getBootstrapState: async (): Promise<AppBootstrapState> => {
+    if (isElectron && window.triVideoAPI.getBootstrapState) {
+      return window.triVideoAPI.getBootstrapState();
+    }
+    return {
+      platforms: mockPlatforms,
+      settings: mockSettings,
+      isMaximized: false,
+      splitConfig: {
+        mode: 'single',
+        leftPlatform: 'bilibili',
+        rightPlatform: 'youtube',
+        focusedPane: 'left',
+        splitRatio: 0.5,
+      },
+    };
+  },
   switchPlatform: async (platform: PlatformId): Promise<boolean> => {
     if (isElectron) return window.triVideoAPI.switchPlatform(platform);
     return true;

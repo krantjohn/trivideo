@@ -1,10 +1,10 @@
-import { ipcMain, BrowserWindow, shell } from 'electron';
+import { app, ipcMain, BrowserWindow, shell } from 'electron';
 import { PlatformManager } from './platform-manager';
 import { SessionManager } from './session-manager';
 import { StorageManager } from './storage';
 import { PLATFORM_CONFIGS } from './platform-config';
-import { AppUpdater } from './updater';
-import { MediaDownloader } from './media-downloader';
+import type { AppUpdater } from './updater';
+import type { MediaDownloader } from './media-downloader';
 import {
   PlatformId,
   ViewMode,
@@ -22,7 +22,18 @@ export function registerIpcHandlers(
   platformManager: PlatformManager,
   sessionManager: SessionManager,
   storageManager: StorageManager
-): void {
+): { ensureMediaDownloader: () => MediaDownloader } {
+  // Single-roundtrip bootstrap state for fast renderer startup
+  ipcMain.handle('app:getBootstrap', async () => {
+    return {
+      platforms: platformManager.getPlatformConfigs(),
+      settings: storageManager.getBootstrapSettings(),
+      isMaximized: platformManager.getIsFullscreen()
+        ? platformManager.getWasMaximizedBeforeFullscreen()
+        : mainWindow.isMaximized(),
+      splitConfig: platformManager.getSplitConfig(),
+    };
+  });
   // Platform & View Management
   ipcMain.handle('platform:switch', async (_, platform: PlatformId) => {
     return platformManager.switchPlatform(platform);
@@ -138,7 +149,7 @@ export function registerIpcHandlers(
   ipcMain.handle('session:loginModal', async (_, platform: PlatformId) => {
     const config = PLATFORM_CONFIGS[platform];
     if (config) {
-      platformManager.switchPlatform(platform);
+      platformManager.switchPlatform(platform, { skipHomeLoad: true });
       platformManager.navigate(config.loginUrl);
     }
   });
@@ -181,15 +192,22 @@ export function registerIpcHandlers(
     return updated;
   });
 
-  // Software Overwrite Updates
-  const appUpdater = new AppUpdater(mainWindow);
+  // Software Overwrite Updates (lazy loaded)
+  let appUpdater: AppUpdater | null = null;
+  const getAppUpdater = (): AppUpdater => {
+    if (!appUpdater) {
+      const { AppUpdater: AppUpdaterCls } = require('./updater') as typeof import('./updater');
+      appUpdater = new AppUpdaterCls(mainWindow);
+    }
+    return appUpdater;
+  };
 
   ipcMain.handle('updater:check', async () => {
-    return appUpdater.checkForUpdates();
+    return getAppUpdater().checkForUpdates();
   });
 
   ipcMain.handle('updater:download', async (_, url?: string) => {
-    return appUpdater.downloadAndInstall(url);
+    return getAppUpdater().downloadAndInstall(url);
   });
 
   ipcMain.handle('updater:openReleasePage', async (_, url?: string) => {
@@ -197,30 +215,56 @@ export function registerIpcHandlers(
   });
 
   ipcMain.handle('updater:getVersion', async () => {
-    return appUpdater.getCurrentVersion();
+    try {
+      return app.getVersion();
+    } catch {
+      return '1.5.0';
+    }
   });
 
   // Single-Item Manual Media Sniffing & Watermark-Free Download (Local Private-Dev Only)
-  const mediaDownloader = new MediaDownloader(mainWindow, platformManager, sessionManager);
+  let mediaDownloader: MediaDownloader | null = null;
+  let mediaInitTimer: NodeJS.Timeout | null = null;
+  const getMediaDownloader = (): MediaDownloader => {
+    if (mediaInitTimer) {
+      clearTimeout(mediaInitTimer);
+      mediaInitTimer = null;
+    }
+    if (!mediaDownloader) {
+      const { MediaDownloader: MediaDownloaderCls } = require('./media-downloader') as typeof import('./media-downloader');
+      mediaDownloader = new MediaDownloaderCls(mainWindow, platformManager, sessionManager);
+    }
+    return mediaDownloader;
+  };
+
+  mediaInitTimer = setTimeout(() => {
+    mediaInitTimer = null;
+    if (!mainWindow.isDestroyed()) {
+      getMediaDownloader();
+    }
+  }, 800);
+  if (typeof mediaInitTimer.unref === 'function') {
+    mediaInitTimer.unref();
+  }
 
   ipcMain.handle('media:sniff', async (_, paneId?: string) => {
-    return mediaDownloader.sniffCurrentMedia(paneId);
+    return getMediaDownloader().sniffCurrentMedia(paneId);
   });
 
   ipcMain.handle('media:download', async (_, request: MediaDownloadRequest) => {
-    return mediaDownloader.startMediaDownload(request);
+    return getMediaDownloader().startMediaDownload(request);
   });
 
   ipcMain.handle('media:getBinaryStatus', async () => {
-    return mediaDownloader.getBinaryStatus();
+    return getMediaDownloader().getBinaryStatus();
   });
 
   ipcMain.handle('media:installBinaries', async () => {
-    return mediaDownloader.installBinaries();
+    return getMediaDownloader().installBinaries();
   });
 
   ipcMain.handle('media:openFolder', async (_, targetPath?: string) => {
-    return mediaDownloader.openDownloadFolder(targetPath);
+    return getMediaDownloader().openDownloadFolder(targetPath);
   });
 
   // Window Controls
@@ -297,4 +341,8 @@ export function registerIpcHandlers(
   mainWindow.on('move', () => {
     platformManager.updateViewPlacement();
   });
+
+  return {
+    ensureMediaDownloader: getMediaDownloader,
+  };
 }
