@@ -46,6 +46,19 @@ export class PlatformManager {
   private bootstrappingDeferred: boolean = false;
   private lastAdaptiveZoom: Map<PlatformId, number> = new Map();
   private lastBiliWidth: number = -1;
+  private lastViewPlacement: Map<
+    PlatformId,
+    {
+      attached: boolean;
+      visible: boolean;
+      muted: boolean;
+      bgThrottled: boolean;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    }
+  > = new Map();
   private currentBounds: ContentBounds = { x: 240, y: 56, width: 1200, height: 844 };
   private onNavChangeCallback?: (state: NavigationState) => void;
   private navErrors: Map<PlatformId, { errorCode: number; errorDescription: string }> = new Map();
@@ -242,6 +255,7 @@ export class PlatformManager {
         webSecurity: true,
         allowRunningInsecureContent: false,
         spellcheck: false,
+        backgroundThrottling: true,
       },
     });
 
@@ -403,6 +417,11 @@ export class PlatformManager {
         if (url && !url.startsWith('about:') && !url.startsWith('chrome:')) {
           this.storageManager.addHistory(platform, title || url, url);
         }
+      } else if (!this.isPlatformCurrentlyVisible(platform)) {
+        // Auto-pause background views that finished loading while hidden so they don't decode video/burn CPU
+        wc.executeJavaScript(
+          'try { document.querySelectorAll("video, audio").forEach(el => { if (!el.paused) el.pause(); }); } catch(e){}'
+        ).catch(() => {});
       }
     });
 
@@ -439,8 +458,13 @@ export class PlatformManager {
 
     // Responsive adaptation for platforms (especially Bilibili in split screen)
     if (platform === 'bilibili') {
-      const injectBiliStyles = () => {
-        if (typeof (wc as any).insertCSS === 'function') {
+      let lastCssUrl = '';
+      const injectBiliStyles = (forceCss: boolean) => {
+        const currentUrl = (typeof wc.getURL === 'function' ? wc.getURL() : '') || '';
+        const baseDocUrl = currentUrl.split('#')[0];
+        const isNewDoc = forceCss || (baseDocUrl !== '' && baseDocUrl !== lastCssUrl);
+        if (isNewDoc && typeof (wc as any).insertCSS === 'function') {
+          lastCssUrl = baseDocUrl;
           (wc as any).insertCSS(`
             /* TriVideo split-screen adaptive styles for Bilibili */
             html, body {
@@ -475,13 +499,14 @@ export class PlatformManager {
           `).catch(() => {});
         }
         const b = this.getPlatformBounds(platform);
-        this.applyAdaptiveZoom('bilibili', b.width, true);
+        const needScaledReflow = isNewDoc && PlatformManager.calculateAdaptiveZoomFactor('bilibili', b.width) < 1.0;
+        this.applyAdaptiveZoom('bilibili', b.width, needScaledReflow);
       };
 
-      wc.on('dom-ready', injectBiliStyles);
-      wc.on('did-finish-load', injectBiliStyles);
-      wc.on('did-navigate', injectBiliStyles);
-      wc.on('did-navigate-in-page', injectBiliStyles);
+      wc.on('dom-ready', () => injectBiliStyles(true));
+      wc.on('did-finish-load', () => injectBiliStyles(false));
+      wc.on('did-navigate', () => injectBiliStyles(false));
+      wc.on('did-navigate-in-page', () => injectBiliStyles(false));
     }
 
     wc.on('enter-html-full-screen', () => {
@@ -757,9 +782,12 @@ export class PlatformManager {
   }
 
   private saveSplitConfig(): void {
-    this.storageManager.updateSettings({
-      splitConfig: this.getSplitConfig(),
-    });
+    const sm = this.storageManager as any;
+    if (typeof sm.updateSettingsDeferred === 'function') {
+      sm.updateSettingsDeferred({ splitConfig: this.getSplitConfig() });
+    } else {
+      this.storageManager.updateSettings({ splitConfig: this.getSplitConfig() });
+    }
   }
 
   public switchPlatform(platform: PlatformId, options?: { skipHomeLoad?: boolean }): boolean {
@@ -798,7 +826,12 @@ export class PlatformManager {
 
     this.activePlatform = platform;
     this.ensureView(platform, !options?.skipHomeLoad);
-    this.storageManager.updateSettings({ lastPlatform: platform });
+    const sm = this.storageManager as any;
+    if (typeof sm.updateSettingsDeferred === 'function') {
+      sm.updateSettingsDeferred({ lastPlatform: platform });
+    } else {
+      this.storageManager.updateSettings({ lastPlatform: platform });
+    }
     this.updateViewPlacement(options?.skipHomeLoad ? { skipHomeFor: platform } : undefined);
     this.emitNavState();
 
@@ -830,28 +863,97 @@ export class PlatformManager {
     }
   }
 
+  private isPlatformCurrentlyVisible(platform: PlatformId): boolean {
+    if (!this.platformViewVisible || this.viewMode !== 'platform') return false;
+    if (this.isFullscreen) return platform === this.fullscreenPlatform;
+    if (this.layoutMode === 'single') return platform === this.activePlatform;
+    return this.getVisiblePanes().some((p) => p.platform === platform);
+  }
+
+  private applyViewPlacementState(
+    platform: PlatformId,
+    view: WebContentsView,
+    target: {
+      attached: boolean;
+      visible: boolean;
+      muted: boolean;
+      bgThrottled: boolean;
+      bounds: ContentBounds;
+      pauseWhenDetaching?: boolean;
+    }
+  ): void {
+    const contentView = this.mainWindow.contentView;
+    const prev = this.lastViewPlacement.get(platform);
+    const actualAttached = contentView.children.includes(view);
+    const rx = Math.round(target.bounds.x);
+    const ry = Math.round(target.bounds.y);
+    const rw = Math.max(0, Math.round(target.bounds.width));
+    const rh = Math.max(0, Math.round(target.bounds.height));
+
+    if (!prev || prev.muted !== target.muted) {
+      view.webContents.setAudioMuted(target.muted);
+    }
+
+    if (!prev || prev.bgThrottled !== target.bgThrottled) {
+      const wcAny = view.webContents as any;
+      if (typeof wcAny.setBackgroundThrottling === 'function') {
+        wcAny.setBackgroundThrottling(target.bgThrottled);
+      }
+    }
+
+    if (target.attached && !actualAttached) {
+      contentView.addChildView(view);
+    } else if (!target.attached && actualAttached) {
+      if (target.pauseWhenDetaching) {
+        view.webContents
+          .executeJavaScript(
+            'try { document.querySelectorAll("video, audio").forEach(el => { if (!el.paused) el.pause(); }); } catch(e){}'
+          )
+          .catch(() => {});
+      }
+      contentView.removeChildView(view);
+    }
+
+    if ((!prev || prev.visible !== target.visible) && typeof (view as any).setVisible === 'function') {
+      (view as any).setVisible(target.visible);
+    }
+
+    if (!prev || prev.x !== rx || prev.y !== ry || prev.width !== rw || prev.height !== rh) {
+      view.setBounds({ x: rx, y: ry, width: rw, height: rh });
+    }
+
+    this.lastViewPlacement.set(platform, {
+      attached: target.attached,
+      visible: target.visible,
+      muted: target.muted,
+      bgThrottled: target.bgThrottled,
+      x: rx,
+      y: ry,
+      width: rw,
+      height: rh,
+    });
+  }
+
   public updateViewPlacement(options?: { skipHomeFor?: PlatformId }): void {
     if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
-
-    const contentView = this.mainWindow.contentView;
 
     // 1. React modal is visible (Settings, Onboarding, or DownloadModal) -> detach all WebContentsViews
     // Preserve each view's width/height at offscreen (-10000, -10000) so virtualized video swipers
     // (Douyin/Kuaishou) do not fire destructive 0x0 resize events and DOM bounding rects stay valid.
     if (!this.platformViewVisible) {
       for (const [p, view] of this.platformViews.entries()) {
-        if (contentView.children.includes(view)) {
-          contentView.removeChildView(view);
-        }
-        if (typeof (view as any).setVisible === 'function') {
-          (view as any).setVisible(false);
-        }
         const b = this.getPlatformBounds(p);
-        view.setBounds({
-          x: -10000,
-          y: -10000,
-          width: Math.max(320, Math.round(b.width || 1200)),
-          height: Math.max(240, Math.round(b.height || 798)),
+        this.applyViewPlacementState(p, view, {
+          attached: false,
+          visible: false,
+          muted: this.lastViewPlacement.get(p)?.muted ?? false,
+          bgThrottled: true,
+          bounds: {
+            x: -10000,
+            y: -10000,
+            width: Math.max(320, Math.round(b.width || 1200)),
+            height: Math.max(240, Math.round(b.height || 798)),
+          },
         });
       }
       return;
@@ -862,45 +964,38 @@ export class PlatformManager {
       const winBounds = this.mainWindow.getContentBounds();
       for (const [p, view] of this.platformViews.entries()) {
         if (p === this.fullscreenPlatform) {
-          view.webContents.setAudioMuted(false);
-          if (!contentView.children.includes(view)) {
-            contentView.addChildView(view);
-          }
-          if (typeof (view as any).setVisible === 'function') {
-            (view as any).setVisible(true);
-          }
-          view.setBounds({
-            x: 0,
-            y: 0,
-            width: Math.max(0, winBounds.width),
-            height: Math.max(0, winBounds.height),
+          const bounds = { x: 0, y: 0, width: Math.max(0, winBounds.width), height: Math.max(0, winBounds.height) };
+          this.applyViewPlacementState(p, view, {
+            attached: true,
+            visible: true,
+            muted: false,
+            bgThrottled: false,
+            bounds,
           });
           this.applyAdaptiveZoom(p, winBounds.width);
         } else {
-          view.webContents.setAudioMuted(true);
-          if (contentView.children.includes(view)) {
-            contentView.removeChildView(view);
-          }
-          if (typeof (view as any).setVisible === 'function') {
-            (view as any).setVisible(false);
-          }
-          view.setBounds({ x: -10000, y: -10000, width: 0, height: 0 });
+          this.applyViewPlacementState(p, view, {
+            attached: false,
+            visible: false,
+            muted: true,
+            bgThrottled: true,
+            bounds: { x: -10000, y: -10000, width: 0, height: 0 },
+          });
         }
       }
       return;
     }
 
-    // 3. Non-platform view modes (Favorites, History)
+    // 3. Non-platform view modes
     if (this.viewMode !== 'platform') {
-      for (const view of this.platformViews.values()) {
-        view.webContents.setAudioMuted(true);
-        if (contentView.children.includes(view)) {
-          contentView.removeChildView(view);
-        }
-        if (typeof (view as any).setVisible === 'function') {
-          (view as any).setVisible(false);
-        }
-        view.setBounds({ x: -10000, y: -10000, width: 0, height: 0 });
+      for (const [p, view] of this.platformViews.entries()) {
+        this.applyViewPlacementState(p, view, {
+          attached: false,
+          visible: false,
+          muted: true,
+          bgThrottled: true,
+          bounds: { x: -10000, y: -10000, width: 0, height: 0 },
+        });
       }
       return;
     }
@@ -911,33 +1006,23 @@ export class PlatformManager {
       this.ensureView(this.activePlatform, shouldLoadHome);
       for (const [p, view] of this.platformViews.entries()) {
         if (p === this.activePlatform) {
-          view.webContents.setAudioMuted(false);
-          if (!contentView.children.includes(view)) {
-            contentView.addChildView(view);
-          }
-          if (typeof (view as any).setVisible === 'function') {
-            (view as any).setVisible(true);
-          }
-          view.setBounds({
-            x: Math.round(this.singleBounds.x),
-            y: Math.round(this.singleBounds.y),
-            width: Math.max(0, Math.round(this.singleBounds.width)),
-            height: Math.max(0, Math.round(this.singleBounds.height)),
+          this.applyViewPlacementState(p, view, {
+            attached: true,
+            visible: true,
+            muted: false,
+            bgThrottled: false,
+            bounds: this.singleBounds,
           });
           this.applyAdaptiveZoom(p, this.singleBounds.width);
         } else {
-          const wasAttached = contentView.children.includes(view);
-          view.webContents.setAudioMuted(true);
-          if (wasAttached) {
-            view.webContents.executeJavaScript(
-              'try { document.querySelectorAll("video, audio").forEach(el => el.pause()); } catch(e){}'
-            ).catch(() => {});
-            contentView.removeChildView(view);
-          }
-          if (typeof (view as any).setVisible === 'function') {
-            (view as any).setVisible(false);
-          }
-          view.setBounds({ x: -10000, y: -10000, width: 0, height: 0 });
+          this.applyViewPlacementState(p, view, {
+            attached: false,
+            visible: false,
+            muted: true,
+            bgThrottled: true,
+            bounds: { x: -10000, y: -10000, width: 0, height: 0 },
+            pauseWhenDetaching: true,
+          });
         }
       }
       return;
@@ -955,15 +1040,6 @@ export class PlatformManager {
       if (!view) continue;
 
       const isFocused = pane.platform === effectivePlatform;
-      view.webContents.setAudioMuted(!isFocused);
-
-      if (!contentView.children.includes(view)) {
-        contentView.addChildView(view);
-      }
-      if (typeof (view as any).setVisible === 'function') {
-        (view as any).setVisible(true);
-      }
-
       let bounds = this.paneBounds.get(pane.id);
       if (!bounds) {
         if (pane.id === 'pane-1') bounds = this.leftBounds;
@@ -971,11 +1047,12 @@ export class PlatformManager {
         else bounds = { x: -10000, y: -10000, width: 0, height: 0 };
       }
 
-      view.setBounds({
-        x: Math.round(bounds.x),
-        y: Math.round(bounds.y),
-        width: Math.max(0, Math.round(bounds.width)),
-        height: Math.max(0, Math.round(bounds.height)),
+      this.applyViewPlacementState(pane.platform, view, {
+        attached: true,
+        visible: true,
+        muted: !isFocused,
+        bgThrottled: false,
+        bounds,
       });
       this.applyAdaptiveZoom(pane.platform, bounds.width);
     }
@@ -983,18 +1060,14 @@ export class PlatformManager {
     // Detach and pause views not present in active layout
     for (const [p, view] of this.platformViews.entries()) {
       if (!visiblePlatformSet.has(p)) {
-        const wasAttached = contentView.children.includes(view);
-        view.webContents.setAudioMuted(true);
-        if (wasAttached) {
-          view.webContents.executeJavaScript(
-            'try { document.querySelectorAll("video, audio").forEach(el => el.pause()); } catch(e){}'
-          ).catch(() => {});
-          contentView.removeChildView(view);
-        }
-        if (typeof (view as any).setVisible === 'function') {
-          (view as any).setVisible(false);
-        }
-        view.setBounds({ x: -10000, y: -10000, width: 0, height: 0 });
+        this.applyViewPlacementState(p, view, {
+          attached: false,
+          visible: false,
+          muted: true,
+          bgThrottled: true,
+          bounds: { x: -10000, y: -10000, width: 0, height: 0 },
+          pauseWhenDetaching: true,
+        });
       }
     }
   }
@@ -1311,8 +1384,7 @@ export class PlatformManager {
     return img.toPNG();
   }
 
-  // Unified cross-platform batch search
-  public async searchAllPlatforms(query: string): Promise<BatchSearchResult> {
+  private async searchPlatformList(query: string, configs: PlatformConfig[]): Promise<BatchSearchResult> {
     const trimmed = (query || '').trim();
     if (!trimmed) {
       return {
@@ -1326,9 +1398,6 @@ export class PlatformManager {
     const encoded = encodeURIComponent(cleanQuery);
 
     this.bootstrappingDeferred = false;
-    const configs = Object.values(PLATFORM_CONFIGS).filter((c) =>
-      this.enabledPlatformIds.includes(c.id)
-    );
     const submitted: PlatformId[] = [];
     const failed: { platform: PlatformId; reason: string }[] = [];
 
@@ -1381,6 +1450,61 @@ export class PlatformManager {
       submittedPlatforms: submitted,
       failedPlatforms: failed,
     };
+  }
+
+  // Unified cross-platform batch search
+  public async searchAllPlatforms(query: string): Promise<BatchSearchResult> {
+    const configs = Object.values(PLATFORM_CONFIGS).filter((c) =>
+      this.enabledPlatformIds.includes(c.id)
+    );
+    return this.searchPlatformList(query, configs);
+  }
+
+  // Scoped fast search: searches only active platform (or visible split panes) to avoid multi-renderer & proxy congestion
+  public async searchActivePlatforms(query: string): Promise<BatchSearchResult> {
+    const targetIds: PlatformId[] =
+      this.layoutMode === 'single'
+        ? [this.activePlatform]
+        : Array.from(new Set(this.getVisiblePanes().map((p) => p.platform)));
+    const configs = targetIds
+      .map((id) => PLATFORM_CONFIGS[id])
+      .filter((c): c is PlatformConfig => Boolean(c) && this.enabledPlatformIds.includes(c.id));
+    return this.searchPlatformList(query, configs);
+  }
+
+  // Reclaim RAM/CPU from hidden inactive platform renderers while preserving disk sessions/cookies & active panes
+  public releaseBackgroundViews(): { releasedCount: number } {
+    const keepIds = new Set<PlatformId>(
+      this.layoutMode === 'single'
+        ? [this.activePlatform]
+        : this.getVisiblePanes().map((p) => p.platform)
+    );
+    if (this.fullscreenPlatform) {
+      keepIds.add(this.fullscreenPlatform);
+    }
+
+    let releasedCount = 0;
+    for (const [p, view] of Array.from(this.platformViews.entries())) {
+      if (keepIds.has(p)) continue;
+      try {
+        if (this.mainWindow && !this.mainWindow.isDestroyed() && this.mainWindow.contentView.children.includes(view)) {
+          this.mainWindow.contentView.removeChildView(view);
+        }
+        const wcAny = view.webContents as any;
+        if (typeof wcAny?.close === 'function' && !wcAny.isDestroyed?.()) {
+          wcAny.close();
+        }
+      } catch {
+        // ignore cleanup error
+      }
+      this.platformViews.delete(p);
+      this.loadedInitialUrl.delete(p);
+      this.lastViewPlacement.delete(p);
+      this.lastAdaptiveZoom.delete(p);
+      this.navErrors.delete(p);
+      releasedCount++;
+    }
+    return { releasedCount };
   }
 
   // Navigation commands for active platform / focused pane

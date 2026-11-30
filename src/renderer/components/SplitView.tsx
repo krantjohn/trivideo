@@ -58,6 +58,7 @@ export const SplitView: React.FC<SplitViewProps> = ({
 
   const [dragType, setDragType] = useState<'vertical' | 'horizontal' | null>(null);
   const [openDropdownId, setOpenDropdownId] = useState<string | null>(null);
+  const lastMultiBoundsSigRef = useRef<string>('');
 
   const currentMode: LayoutMode = layoutMode || splitConfig?.mode || 'split';
 
@@ -112,6 +113,10 @@ export const SplitView: React.FC<SplitViewProps> = ({
       const r = pane4Ref.current.getBoundingClientRect();
       multiBounds['pane-4'] = { x: r.x, y: r.y, width: Math.max(0, r.width), height: Math.max(0, r.height) };
     }
+
+    const sig = JSON.stringify(multiBounds);
+    if (sig === lastMultiBoundsSigRef.current) return;
+    lastMultiBoundsSigRef.current = sig;
 
     if (onMultiBoundsChange) {
       onMultiBoundsChange(multiBounds);

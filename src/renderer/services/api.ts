@@ -256,6 +256,23 @@ export const triVideoService: ElectronAPI = {
       failedPlatforms: [],
     };
   },
+  searchActive: async (query: string): Promise<BatchSearchResult> => {
+    if (isElectron && window.triVideoAPI.searchActive) return window.triVideoAPI.searchActive(query);
+    if (isElectron) return window.triVideoAPI.searchAll(query);
+    const cleanQuery = (query || '').trim().slice(0, 200);
+    return {
+      query: cleanQuery,
+      totalPlatforms: 1,
+      submittedPlatforms: ['bilibili'],
+      failedPlatforms: [],
+    };
+  },
+  releaseBackgroundViews: async (): Promise<{ releasedCount: number }> => {
+    if (isElectron && window.triVideoAPI.releaseBackgroundViews) {
+      return window.triVideoAPI.releaseBackgroundViews();
+    }
+    return { releasedCount: 0 };
+  },
 
   // Split-Screen Layout Management
   setLayoutMode: async (mode: LayoutMode): Promise<boolean> => {

@@ -297,3 +297,94 @@ test('Startup Optimization: switchPlatform with skipHomeLoad skips homeUrl in up
   pm.navigate('https://passport.bilibili.com/login');
   assert.deepEqual(biliView.webContents.loadedUrls, ['https://passport.bilibili.com/login']);
 });
+
+test('Runtime Lag Optimization: searchActivePlatforms searches only visible pane(s) without waking inactive platforms', async () => {
+  const storagePath = getTempStoragePath('trivideo-active-search');
+  const storage = new StorageManager(storagePath);
+  storage.updateSettings({
+    platformSetupCompleted: true,
+    lastPlatform: 'douyin',
+    enabledPlatformIds: ['bilibili', 'douyin', 'kuaishou', 'youtube'],
+  });
+
+  const win = new MockBrowserWindow();
+  const sm = new SessionManager();
+  const pm = new PlatformManager(win, sm, storage, { deferInitialLoad: true });
+  pm.loadInitialViews();
+
+  const res = await pm.searchActivePlatforms('猫猫');
+  assert.deepEqual(res.submittedPlatforms, ['douyin'], 'Single mode searchActivePlatforms must target only active platform');
+  assert.equal(pm.platformViews.getRaw('bilibili'), undefined, 'Inactive bilibili must not be woken');
+  assert.equal(pm.platformViews.getRaw('youtube'), undefined, 'Inactive youtube must not be woken');
+
+  // Switch to split mode -> searches only visible split panes
+  pm.setLayoutMode('split');
+  const splitRes = await pm.searchActivePlatforms('风景');
+  const visible = pm.getVisiblePanes().map((p) => p.platform);
+  assert.deepEqual(splitRes.submittedPlatforms, visible);
+});
+
+test('Runtime Lag Optimization: releaseBackgroundViews destroys hidden views while preserving active view', () => {
+  const storagePath = getTempStoragePath('trivideo-release-bg');
+  const storage = new StorageManager(storagePath);
+  storage.updateSettings({
+    platformSetupCompleted: true,
+    lastPlatform: 'douyin',
+    enabledPlatformIds: ['bilibili', 'douyin', 'kuaishou'],
+  });
+
+  const win = new MockBrowserWindow();
+  const sm = new SessionManager();
+  const pm = new PlatformManager(win, sm, storage, { deferInitialLoad: true });
+  pm.loadInitialViews();
+  pm.switchPlatform('bilibili');
+  pm.switchPlatform('kuaishou');
+  pm.switchPlatform('douyin');
+
+  // Active is douyin; bilibili and kuaishou are hidden background views
+  const res = pm.releaseBackgroundViews();
+  assert.equal(res.releasedCount, 2);
+  assert.ok(pm.platformViews.getRaw('douyin'), 'Active douyin view must be preserved');
+  assert.equal(pm.platformViews.getRaw('bilibili'), undefined);
+  assert.equal(pm.platformViews.getRaw('kuaishou'), undefined);
+});
+
+test('Runtime Lag Optimization: updateSettingsDeferred defers sync write until flushSync() and Bilibili CSS injects once per doc', () => {
+  const storagePath = getTempStoragePath('trivideo-deferred-settings');
+  const storage = new StorageManager(storagePath);
+  storage.updateSettings({
+    platformSetupCompleted: true,
+    lastPlatform: 'bilibili',
+    enabledPlatformIds: ['bilibili', 'douyin'],
+  });
+
+  storage.updateSettingsDeferred({ lastPlatform: 'douyin' });
+  // Not immediately flushed until timer or flushSync()
+  assert.equal(storage.getSettings().lastPlatform, 'douyin');
+  storage.flushSync();
+  const reloaded = new StorageManager(storagePath);
+  assert.equal(reloaded.getSettings().lastPlatform, 'douyin');
+
+  // Bilibili CSS injection deduplicates repeated did-finish-load / did-navigate-in-page on the same doc
+  const win = new MockBrowserWindow();
+  let insertCount = 0;
+  let execCount = 0;
+  const sm = new SessionManager();
+  const pm = new PlatformManager(win, sm, storage, { deferInitialLoad: true });
+  storage.updateSettings({ lastPlatform: 'bilibili' });
+  const biliView = pm.ensureView('bilibili', false);
+  biliView.webContents.insertCSS = () => {
+    insertCount++;
+    return Promise.resolve();
+  };
+  biliView.webContents.executeJavaScript = () => {
+    execCount++;
+    return Promise.resolve();
+  };
+  biliView.webContents.getURL = () => 'https://www.bilibili.com/video/BV1test';
+
+  biliView.webContents.emit('dom-ready');
+  biliView.webContents.emit('did-finish-load');
+  biliView.webContents.emit('did-navigate-in-page');
+  assert.equal(insertCount, 1, 'Bilibili CSS should inject once per document navigation');
+});

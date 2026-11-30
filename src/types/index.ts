@@ -160,6 +160,8 @@ export interface ElectronAPI {
   setViewMode: (mode: ViewMode) => Promise<void>;
   setPlatformViewVisible: (visible: boolean) => Promise<void>;
   searchAll: (query: string) => Promise<BatchSearchResult>;
+  searchActive?: (query: string) => Promise<BatchSearchResult>;
+  releaseBackgroundViews?: () => Promise<{ releasedCount: number }>;
 
   // Split-Screen Layout Management
   setLayoutMode: (mode: LayoutMode) => Promise<boolean>;

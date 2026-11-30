@@ -527,7 +527,7 @@ export const App: React.FC = () => {
     setTimeout(updateContentBounds, 100);
   };
 
-  const handleSearch = async (query: string) => {
+  const handleSearch = async (query: string, syncAll: boolean = false) => {
     const trimmed = query.trim();
     if (!trimmed) return;
 
@@ -537,18 +537,23 @@ export const App: React.FC = () => {
     }
 
     try {
-      const result = await triVideoService.searchAll(trimmed);
+      const result = syncAll
+        ? await triVideoService.searchAll(trimmed)
+        : await (triVideoService.searchActive ? triVideoService.searchActive(trimmed) : triVideoService.searchAll(trimmed));
       if (result && result.submittedPlatforms.length > 0) {
-        if (result.failedPlatforms.length === 0) {
-          showToast(`已向 ${result.submittedPlatforms.length} 个平台提交搜索：「${result.query}」`);
+        if (result.submittedPlatforms.length === 1) {
+          const name = platforms.find((p) => p.id === result.submittedPlatforms[0])?.name || '当前平台';
+          showToast(`已在「${name}」搜索：「${result.query}」`);
+        } else if (result.failedPlatforms.length === 0) {
+          showToast(`已向 ${result.submittedPlatforms.length} 个屏幕/平台提交搜索：「${result.query}」`);
         } else {
-          showToast(`已向 ${result.submittedPlatforms.length} 个平台提交搜索，${result.failedPlatforms.length} 个平台异常`);
+          showToast(`已提交 ${result.submittedPlatforms.length} 个平台搜索，${result.failedPlatforms.length} 个异常`);
         }
       } else {
         showToast('搜索提交未完成，请检查关键词或网络');
       }
     } catch (err) {
-      console.error('Failed to execute batch search:', err);
+      console.error('Failed to execute search:', err);
       showToast('搜索提交失败，请重试');
     }
   };

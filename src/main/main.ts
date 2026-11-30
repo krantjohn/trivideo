@@ -22,6 +22,13 @@ if (!gotTheLock) {
     }
   });
 
+  // Apply Chromium network & cache performance switches early (before app.whenReady)
+  // 1. Disable QUIC/HTTP3 to prevent UDP handshake stalls behind local HTTP proxies & domestic CDNs
+  app.commandLine.appendSwitch('disable-quic');
+  // 2. Cap per-partition HTTP/media cache so SimpleCache indices stay fast and lean
+  app.commandLine.appendSwitch('disk-cache-size', String(150 * 1024 * 1024));
+  app.commandLine.appendSwitch('media-cache-size', String(100 * 1024 * 1024));
+
   // Apply security policies early
   setupSecurityPolicies();
 

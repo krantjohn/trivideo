@@ -1145,7 +1145,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   );
                 })}
 
-                <div style={{ paddingTop: '8px', borderTop: '1px solid var(--border-subtle)' }}>
+                <div style={{ paddingTop: '8px', borderTop: '1px solid var(--border-subtle)', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                  <button
+                    onClick={async () => {
+                      try {
+                        const res = triVideoService.releaseBackgroundViews
+                          ? await triVideoService.releaseBackgroundViews()
+                          : { releasedCount: 0 };
+                        showToast(
+                          res.releasedCount > 0
+                            ? `已释放 ${res.releasedCount} 个后台闲置平台内存`
+                            : '当前没有闲置后台平台可释放'
+                        );
+                      } catch {
+                        showToast('释放后台内存失败');
+                      }
+                    }}
+                    style={{
+                      padding: '8px 14px',
+                      borderRadius: 'var(--radius-md)',
+                      backgroundColor: 'var(--bg-surface)',
+                      border: '1px solid var(--border-normal)',
+                      color: 'var(--accent-primary)',
+                      fontSize: '12px',
+                      fontWeight: 500,
+                    }}
+                    className="hover-btn"
+                  >
+                    一键释放后台标签页内存
+                  </button>
                   <button
                     onClick={() => {
                       onClearAllCache();

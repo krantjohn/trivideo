@@ -37,7 +37,7 @@ interface TopNavProps {
   onStop: () => void;
   onGoHome: () => void;
   onOpenExternal: () => void;
-  onSearch: (query: string) => void;
+  onSearch: (query: string, syncAll?: boolean) => void;
   sessionStatuses?: Record<PlatformId, PlatformSessionStatus>;
   isMaximized: boolean;
   onMinimize: () => void;
@@ -74,6 +74,7 @@ export const TopNav: React.FC<TopNavProps> = ({
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [syncAllSearch, setSyncAllSearch] = useState(false);
 
   const handleTriggerSearch = async () => {
     const trimmed = searchQuery.trim();
@@ -81,7 +82,7 @@ export const TopNav: React.FC<TopNavProps> = ({
 
     try {
       setIsSubmitting(true);
-      await onSearch(trimmed);
+      await onSearch(trimmed, syncAllSearch);
     } finally {
       setTimeout(() => setIsSubmitting(false), 300);
     }
@@ -281,11 +282,31 @@ export const TopNav: React.FC<TopNavProps> = ({
           placeholder={theme === 'cat' ? "全网聚合搜喵... 🐾 (Enter)" : theme === 'adventure' ? "探险全网视频卷轴... 📜 (Enter)" : "搜索 (Enter)..."}
           style={{
             flex: 1,
+            minWidth: 0,
             background: 'transparent',
             fontSize: '12px',
             color: 'var(--text-primary)',
           }}
         />
+        <button
+          type="button"
+          data-id="btn-search-scope"
+          onClick={() => setSyncAllSearch((v) => !v)}
+          title={syncAllSearch ? '当前为多端同时搜（点击切换为仅当前屏极速搜）' : '当前仅搜索所在屏幕，流畅不卡顿（点击切换多端同时搜）'}
+          style={{
+            fontSize: '10px',
+            fontWeight: 600,
+            padding: '2px 6px',
+            borderRadius: 'var(--radius-full)',
+            backgroundColor: syncAllSearch ? 'var(--accent-primary)' : 'var(--bg-surface)',
+            color: syncAllSearch ? '#ffffff' : 'var(--text-muted)',
+            border: '1px solid var(--border-subtle)',
+            flexShrink: 0,
+          }}
+          className="hover-btn"
+        >
+          {syncAllSearch ? '多端' : '当前'}
+        </button>
         {searchQuery && (
           <button
             onClick={handleClearSearch}

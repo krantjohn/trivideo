@@ -595,9 +595,36 @@ export class MediaDownloader {
       return;
     }
 
-    ses.webRequest.onResponseStarted((details) => {
+    const SKIP_RESOURCE_TYPES = new Set([
+      'stylesheet',
+      'script',
+      'font',
+      'ping',
+      'cspReport',
+      'subFrame',
+      'websocket',
+    ]);
+
+    const onResponse = (details: Electron.OnResponseStartedListenerDetails) => {
       try {
+        if (details.resourceType && SKIP_RESOURCE_TYPES.has(details.resourceType)) {
+          return;
+        }
+        if (typeof details.statusCode === 'number' && details.statusCode >= 400) {
+          return;
+        }
         const url = details.url;
+        if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) {
+          return;
+        }
+        if (
+          url.includes('data.bilibili.com/') ||
+          url.includes('cm.bilibili.com/') ||
+          url.includes('mon.zijieapi.com/') ||
+          url.includes('mcs.zijieapi.com/')
+        ) {
+          return;
+        }
         const headers = details.responseHeaders || {};
         const ctRaw = headers['content-type'] || headers['Content-Type'] || [];
         const clRaw = headers['content-length'] || headers['Content-Length'] || [];
@@ -673,7 +700,13 @@ export class MediaDownloader {
       } catch {
         // Passive listener must never throw
       }
-    });
+    };
+
+    if (ses.webRequest.onResponseStarted.length === 1) {
+      (ses.webRequest as any).onResponseStarted(onResponse);
+    } else {
+      ses.webRequest.onResponseStarted({ urls: ['http://*/*', 'https://*/*'] }, onResponse);
+    }
   }
 
   public recordSniffedStream(platform: PlatformId, record: SniffedStreamRecord): void {

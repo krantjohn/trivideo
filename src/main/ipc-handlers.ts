@@ -63,6 +63,14 @@ export function registerIpcHandlers(
     return platformManager.searchAllPlatforms(query);
   });
 
+  ipcMain.handle('platform:searchActive', async (_, query: string) => {
+    return platformManager.searchActivePlatforms(query);
+  });
+
+  ipcMain.handle('platform:releaseBackground', async () => {
+    return platformManager.releaseBackgroundViews();
+  });
+
   // Split-Screen Layout Management
   ipcMain.handle('layout:setMode', async (_, mode: LayoutMode) => {
     return platformManager.setLayoutMode(mode);
@@ -334,12 +342,16 @@ export function registerIpcHandlers(
     }
   });
 
+  let resizePlacementTimer: NodeJS.Timeout | null = null;
   mainWindow.on('resize', () => {
-    platformManager.updateViewPlacement();
-  });
-
-  mainWindow.on('move', () => {
-    platformManager.updateViewPlacement();
+    if (resizePlacementTimer) clearTimeout(resizePlacementTimer);
+    resizePlacementTimer = setTimeout(() => {
+      resizePlacementTimer = null;
+      platformManager.updateViewPlacement();
+    }, 16);
+    if (typeof resizePlacementTimer.unref === 'function') {
+      resizePlacementTimer.unref();
+    }
   });
 
   return {

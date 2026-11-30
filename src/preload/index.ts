@@ -40,6 +40,8 @@ const api: ElectronAPI = {
   setViewMode: (mode: ViewMode) => ipcRenderer.invoke('platform:setViewMode', mode),
   setPlatformViewVisible: (visible: boolean) => ipcRenderer.invoke('platform:setVisible', visible),
   searchAll: (query: string) => ipcRenderer.invoke('platform:searchAll', query),
+  searchActive: (query: string) => ipcRenderer.invoke('platform:searchActive', query),
+  releaseBackgroundViews: () => ipcRenderer.invoke('platform:releaseBackground'),
 
 
 

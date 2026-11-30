@@ -310,7 +310,7 @@ export class StorageManager {
     return s;
   }
 
-  public updateSettings(partial: Partial<AppSettings>): AppSettings {
+  private applySettingsPartial(partial: Partial<AppSettings>): AppSettings {
     const nextSettings = { ...this.data.settings, ...partial };
     if (partial.enabledPlatformIds !== undefined) {
       nextSettings.enabledPlatformIds = this.sanitizeEnabledPlatforms(partial.enabledPlatformIds);
@@ -325,7 +325,22 @@ export class StorageManager {
       nextSettings.customBgOpacity = Math.max(0, Math.min(1, Number(partial.customBgOpacity) || 0));
     }
     this.data.settings = nextSettings;
+    return nextSettings;
+  }
+
+  public updateSettings(partial: Partial<AppSettings>): AppSettings {
+    this.applySettingsPartial(partial);
     this.saveData();
+    return { ...this.data.settings };
+  }
+
+  /**
+   * Debounced settings persistence for high-frequency navigation/focus/split updates
+   * so writing large JSON (e.g. customBgImage) never blocks the Electron main thread.
+   */
+  public updateSettingsDeferred(partial: Partial<AppSettings>): AppSettings {
+    this.applySettingsPartial(partial);
+    this.scheduleSaveData(300);
     return { ...this.data.settings };
   }
 }
