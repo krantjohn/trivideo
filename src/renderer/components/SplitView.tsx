@@ -151,7 +151,16 @@ export const SplitView: React.FC<SplitViewProps> = ({
   useEffect(() => {
     if (!dragType) return;
 
+    const handleMouseUp = () => {
+      setDragType(null);
+      updateBounds();
+    };
+
     const handleMouseMove = (e: MouseEvent) => {
+      if (e.buttons === 0) {
+        handleMouseUp();
+        return;
+      }
       if (!containerRef.current) return;
       const rect = containerRef.current.getBoundingClientRect();
 
@@ -176,17 +185,26 @@ export const SplitView: React.FC<SplitViewProps> = ({
       updateBounds();
     };
 
-    const handleMouseUp = () => {
-      setDragType(null);
-      updateBounds();
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleMouseUp();
+      }
     };
 
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
+    window.addEventListener('pointerup', handleMouseUp);
+    window.addEventListener('pointercancel', handleMouseUp);
+    window.addEventListener('blur', handleMouseUp);
+    window.addEventListener('keydown', handleKeyDown);
 
     return () => {
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('mouseup', handleMouseUp);
+      window.removeEventListener('pointerup', handleMouseUp);
+      window.removeEventListener('pointercancel', handleMouseUp);
+      window.removeEventListener('blur', handleMouseUp);
+      window.removeEventListener('keydown', handleKeyDown);
     };
   }, [dragType, onVerticalRatioChange, onHorizontalRatioChange, onRatioChange, updateBounds]);
 
@@ -681,6 +699,20 @@ export const SplitView: React.FC<SplitViewProps> = ({
       {/* Drag Overlay: Prevents WebContentsView from eating mousemove during rapid dragging */}
       {dragType !== null && (
         <div
+          onMouseUp={() => {
+            setDragType(null);
+            updateBounds();
+          }}
+          onMouseMove={(e) => {
+            if (e.buttons === 0) {
+              setDragType(null);
+              updateBounds();
+            }
+          }}
+          onClick={() => {
+            setDragType(null);
+            updateBounds();
+          }}
           style={{
             position: 'fixed',
             inset: 0,

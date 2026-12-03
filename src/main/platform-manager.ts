@@ -91,6 +91,9 @@ export class PlatformManager {
   private preFullscreenLayoutMode: LayoutMode = 'single';
   private fullscreenPlatform: PlatformId | null = null;
   private onSplitConfigChangeCallback?: (config: SplitConfig) => void;
+  private lastPlatformUrls: Map<PlatformId, string> = new Map();
+  private viewLastHiddenAt: Map<PlatformId, number> = new Map();
+  private idleCleanupTimer: NodeJS.Timeout | null = null;
 
   constructor(
     mainWindow: BrowserWindow,
@@ -163,6 +166,17 @@ export class PlatformManager {
     this.initViews();
     this.setupWindowListeners();
     this.updateViewPlacement();
+    this.startIdleCleanupTimer();
+  }
+
+  private startIdleCleanupTimer(): void {
+    if (this.idleCleanupTimer) return;
+    this.idleCleanupTimer = setInterval(() => {
+      this.pruneIdleBackgroundViews();
+    }, 15_000);
+    if (typeof this.idleCleanupTimer.unref === 'function') {
+      this.idleCleanupTimer.unref();
+    }
   }
 
   private ensureValidPanes(): void {
@@ -273,7 +287,8 @@ export class PlatformManager {
     if (loadHomeIfNeeded && !this.loadedInitialUrl.has(platform)) {
       this.loadedInitialUrl.add(platform);
       const config = PLATFORM_CONFIGS[platform];
-      view.webContents.loadURL(config.homeUrl).catch((err: any) => {
+      const targetUrl = this.lastPlatformUrls.get(platform) || config.homeUrl;
+      view.webContents.loadURL(targetUrl).catch((err: any) => {
         if (err?.code !== 'ERR_ABORTED' && err?.errno !== -3) {
           console.warn(`[PlatformManager] Initial load failed for ${platform}:`, err.message);
         }
@@ -343,6 +358,14 @@ export class PlatformManager {
         this.handleLeaveFullScreen();
       }
     });
+
+    const resyncWindowSurface = () => {
+      if (!this.mainWindow || this.mainWindow.isDestroyed() || this.mainWindow.isMinimized()) return;
+      this.lastViewPlacement.clear();
+      this.updateViewPlacement();
+    };
+    this.mainWindow.on('restore', resyncWindowSurface);
+    this.mainWindow.on('unmaximize', resyncWindowSurface);
   }
 
   private setupViewEvents(platform: PlatformId, view: WebContentsView): void {
@@ -431,16 +454,48 @@ export class PlatformManager {
       }
     });
 
-    wc.on('did-navigate', () => {
+    wc.on('did-navigate', (_e, url) => {
+      if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
+        this.lastPlatformUrls.set(platform, url);
+      }
       this.navErrors.delete(platform);
       if (this.activePlatform === platform) {
         this.emitNavState();
       }
     });
 
-    wc.on('did-navigate-in-page', () => {
+    wc.on('did-navigate-in-page', (_e, url) => {
+      if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
+        this.lastPlatformUrls.set(platform, url);
+      }
       if (this.activePlatform === platform) {
         this.emitNavState();
+      }
+    });
+
+    // Crash & hang auto-recovery: never leave a dead gray-black WebContentsView on screen
+    wc.on('render-process-gone', (_e, details) => {
+      if (details?.reason === 'clean-exit') return;
+      console.warn(`[PlatformManager] ${platform} renderer gone (${details?.reason}); recovering view`);
+      const wasVisible = this.isPlatformCurrentlyVisible(platform);
+      this.releaseSingleView(platform, true);
+      if (wasVisible && this.mainWindow && !this.mainWindow.isDestroyed()) {
+        setImmediate(() => {
+          if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
+          this.ensureView(platform, true);
+          this.updateViewPlacement();
+        });
+      }
+    });
+
+    wc.on('unresponsive', () => {
+      console.warn(`[PlatformManager] ${platform} renderer became unresponsive`);
+    });
+
+    wc.on('responsive', () => {
+      if (this.isPlatformCurrentlyVisible(platform)) {
+        this.lastViewPlacement.delete(platform);
+        this.updateViewPlacement();
       }
     });
 
@@ -466,35 +521,37 @@ export class PlatformManager {
         if (isNewDoc && typeof (wc as any).insertCSS === 'function') {
           lastCssUrl = baseDocUrl;
           (wc as any).insertCSS(`
-            /* TriVideo split-screen adaptive styles for Bilibili */
-            html, body {
-              min-width: 0 !important;
-              max-width: 100% !important;
-              overflow-x: auto !important;
-            }
-            #i_cecream, #app, .bili-layout, .bili-feed4, #biliMainHeader, .bili-header, .video-container-v1, .bpx-player-container {
-              max-width: 100% !important;
-              min-width: 0 !important;
-              box-sizing: border-box !important;
-            }
-            .bili-header, .bili-header__bar, .bili-header__channel {
-              max-width: 100% !important;
-              min-width: 0 !important;
-            }
-            .video-container-v1 {
-              display: flex !important;
-              flex-wrap: wrap !important;
-              justify-content: center !important;
-              max-width: 100% !important;
-              min-width: 0 !important;
-            }
-            .video-container-v1 .left-container {
-              min-width: 0 !important;
-              flex: 1 1 600px !important;
-            }
-            .video-container-v1 .right-container {
-              min-width: 0 !important;
-              flex: 0 0 350px !important;
+            /* TriVideo split-screen adaptive styles for Bilibili (<1160px panes only; wide single-screen uses native desktop layout) */
+            @media (max-width: 1159px) {
+              html, body {
+                min-width: 0 !important;
+                max-width: 100% !important;
+                overflow-x: auto !important;
+              }
+              #i_cecream, #app, .bili-layout, .bili-feed4, #biliMainHeader, .bili-header, .video-container-v1, .bpx-player-container {
+                max-width: 100% !important;
+                min-width: 0 !important;
+                box-sizing: border-box !important;
+              }
+              .bili-header, .bili-header__bar, .bili-header__channel {
+                max-width: 100% !important;
+                min-width: 0 !important;
+              }
+              .video-container-v1 {
+                display: flex !important;
+                flex-wrap: wrap !important;
+                justify-content: center !important;
+                max-width: 100% !important;
+                min-width: 0 !important;
+              }
+              .video-container-v1 .left-container {
+                min-width: 0 !important;
+                flex: 1 1 600px !important;
+              }
+              .video-container-v1 .right-container {
+                min-width: 0 !important;
+                flex: 0 0 350px !important;
+              }
             }
           `).catch(() => {});
         }
@@ -716,20 +773,32 @@ export class PlatformManager {
     this.emitSplitConfig();
   }
 
+  private static isValidBounds(bounds?: ContentBounds | null): bounds is ContentBounds {
+    return Boolean(
+      bounds &&
+        Number.isFinite(bounds.width) &&
+        Number.isFinite(bounds.height) &&
+        bounds.width >= 50 &&
+        bounds.height >= 50
+    );
+  }
+
   public setSplitBounds(bounds: SplitBounds): void {
-    if (bounds.left) {
+    if (PlatformManager.isValidBounds(bounds.left)) {
       this.leftBounds = bounds.left;
       this.paneBounds.set('pane-1', bounds.left);
       this.paneBounds.set('left', bounds.left);
     }
-    if (bounds.right) {
+    if (PlatformManager.isValidBounds(bounds.right)) {
       this.rightBounds = bounds.right;
       this.paneBounds.set('pane-2', bounds.right);
       this.paneBounds.set('right', bounds.right);
     }
     if (bounds.paneBounds) {
       for (const [id, b] of Object.entries(bounds.paneBounds)) {
-        this.paneBounds.set(id, b);
+        if (PlatformManager.isValidBounds(b)) {
+          this.paneBounds.set(id, b);
+        }
       }
     }
     if (this.layoutMode !== 'single' && !this.isFullscreen) {
@@ -739,13 +808,15 @@ export class PlatformManager {
 
   public setMultiPaneBounds(bounds: Record<string, ContentBounds>): void {
     for (const [id, b] of Object.entries(bounds)) {
-      this.paneBounds.set(id, b);
+      if (PlatformManager.isValidBounds(b)) {
+        this.paneBounds.set(id, b);
+      }
     }
-    if (bounds['pane-1']) {
+    if (PlatformManager.isValidBounds(bounds['pane-1'])) {
       this.leftBounds = bounds['pane-1'];
       this.paneBounds.set('left', bounds['pane-1']);
     }
-    if (bounds['pane-2']) {
+    if (PlatformManager.isValidBounds(bounds['pane-2'])) {
       this.rightBounds = bounds['pane-2'];
       this.paneBounds.set('right', bounds['pane-2']);
     }
@@ -856,11 +927,24 @@ export class PlatformManager {
   }
 
   public setContentBounds(bounds: ContentBounds): void {
+    if (!PlatformManager.isValidBounds(bounds)) {
+      return;
+    }
     this.singleBounds = bounds;
     this.currentBounds = bounds;
     if (this.layoutMode === 'single' && !this.isFullscreen) {
       this.updateViewPlacement();
     }
+  }
+
+  private getOffscreenPreserveBounds(platform: PlatformId): ContentBounds {
+    const b = this.getPlatformBounds(platform);
+    return {
+      x: -10000,
+      y: -10000,
+      width: Math.max(320, Math.round(b.width || 1200)),
+      height: Math.max(240, Math.round(b.height || 798)),
+    };
   }
 
   private isPlatformCurrentlyVisible(platform: PlatformId): boolean {
@@ -899,6 +983,12 @@ export class PlatformManager {
       if (typeof wcAny.setBackgroundThrottling === 'function') {
         wcAny.setBackgroundThrottling(target.bgThrottled);
       }
+    }
+
+    if (target.attached) {
+      this.viewLastHiddenAt.delete(platform);
+    } else if (!this.viewLastHiddenAt.has(platform)) {
+      this.viewLastHiddenAt.set(platform, Date.now());
     }
 
     if (target.attached && !actualAttached) {
@@ -942,18 +1032,12 @@ export class PlatformManager {
     // (Douyin/Kuaishou) do not fire destructive 0x0 resize events and DOM bounding rects stay valid.
     if (!this.platformViewVisible) {
       for (const [p, view] of this.platformViews.entries()) {
-        const b = this.getPlatformBounds(p);
         this.applyViewPlacementState(p, view, {
           attached: false,
           visible: false,
           muted: this.lastViewPlacement.get(p)?.muted ?? false,
           bgThrottled: true,
-          bounds: {
-            x: -10000,
-            y: -10000,
-            width: Math.max(320, Math.round(b.width || 1200)),
-            height: Math.max(240, Math.round(b.height || 798)),
-          },
+          bounds: this.getOffscreenPreserveBounds(p),
         });
       }
       return;
@@ -979,7 +1063,7 @@ export class PlatformManager {
             visible: false,
             muted: true,
             bgThrottled: true,
-            bounds: { x: -10000, y: -10000, width: 0, height: 0 },
+            bounds: this.getOffscreenPreserveBounds(p),
           });
         }
       }
@@ -994,7 +1078,7 @@ export class PlatformManager {
           visible: false,
           muted: true,
           bgThrottled: true,
-          bounds: { x: -10000, y: -10000, width: 0, height: 0 },
+          bounds: this.getOffscreenPreserveBounds(p),
         });
       }
       return;
@@ -1020,7 +1104,7 @@ export class PlatformManager {
             visible: false,
             muted: true,
             bgThrottled: true,
-            bounds: { x: -10000, y: -10000, width: 0, height: 0 },
+            bounds: this.getOffscreenPreserveBounds(p),
             pauseWhenDetaching: true,
           });
         }
@@ -1044,7 +1128,7 @@ export class PlatformManager {
       if (!bounds) {
         if (pane.id === 'pane-1') bounds = this.leftBounds;
         else if (pane.id === 'pane-2') bounds = this.rightBounds;
-        else bounds = { x: -10000, y: -10000, width: 0, height: 0 };
+        else bounds = this.getOffscreenPreserveBounds(pane.platform);
       }
 
       this.applyViewPlacementState(pane.platform, view, {
@@ -1065,7 +1149,7 @@ export class PlatformManager {
           visible: false,
           muted: true,
           bgThrottled: true,
-          bounds: { x: -10000, y: -10000, width: 0, height: 0 },
+          bounds: this.getOffscreenPreserveBounds(p),
           pauseWhenDetaching: true,
         });
       }
@@ -1472,8 +1556,36 @@ export class PlatformManager {
     return this.searchPlatformList(query, configs);
   }
 
-  // Reclaim RAM/CPU from hidden inactive platform renderers while preserving disk sessions/cookies & active panes
-  public releaseBackgroundViews(): { releasedCount: number } {
+  private releaseSingleView(p: PlatformId, isCrash: boolean = false): boolean {
+    const view = this.platformViews.getRaw(p);
+    if (!view) return false;
+    try {
+      if (!isCrash && typeof view.webContents.getURL === 'function' && !view.webContents.isDestroyed?.()) {
+        const curUrl = view.webContents.getURL();
+        if (curUrl && (curUrl.startsWith('http://') || curUrl.startsWith('https://'))) {
+          this.lastPlatformUrls.set(p, curUrl);
+        }
+      }
+      if (this.mainWindow && !this.mainWindow.isDestroyed() && this.mainWindow.contentView.children.includes(view)) {
+        this.mainWindow.contentView.removeChildView(view);
+      }
+      const wcAny = view.webContents as any;
+      if (typeof wcAny?.close === 'function' && !wcAny.isDestroyed?.()) {
+        wcAny.close();
+      }
+    } catch {
+      // ignore cleanup error
+    }
+    this.platformViews.delete(p);
+    this.loadedInitialUrl.delete(p);
+    this.lastViewPlacement.delete(p);
+    this.lastAdaptiveZoom.delete(p);
+    this.navErrors.delete(p);
+    this.viewLastHiddenAt.delete(p);
+    return true;
+  }
+
+  private getProtectedPlatforms(): Set<PlatformId> {
     const keepIds = new Set<PlatformId>(
       this.layoutMode === 'single'
         ? [this.activePlatform]
@@ -1482,29 +1594,78 @@ export class PlatformManager {
     if (this.fullscreenPlatform) {
       keepIds.add(this.fullscreenPlatform);
     }
+    return keepIds;
+  }
 
+  // Reclaim RAM/CPU from hidden inactive platform renderers while preserving disk sessions/cookies & active panes
+  public releaseBackgroundViews(): { releasedCount: number } {
+    const keepIds = this.getProtectedPlatforms();
     let releasedCount = 0;
-    for (const [p, view] of Array.from(this.platformViews.entries())) {
+    for (const p of Array.from(this.platformViews.keys())) {
       if (keepIds.has(p)) continue;
-      try {
-        if (this.mainWindow && !this.mainWindow.isDestroyed() && this.mainWindow.contentView.children.includes(view)) {
-          this.mainWindow.contentView.removeChildView(view);
-        }
-        const wcAny = view.webContents as any;
-        if (typeof wcAny?.close === 'function' && !wcAny.isDestroyed?.()) {
-          wcAny.close();
-        }
-      } catch {
-        // ignore cleanup error
+      if (this.releaseSingleView(p)) {
+        releasedCount++;
       }
-      this.platformViews.delete(p);
-      this.loadedInitialUrl.delete(p);
-      this.lastViewPlacement.delete(p);
-      this.lastAdaptiveZoom.delete(p);
-      this.navErrors.delete(p);
-      releasedCount++;
     }
     return { releasedCount };
+  }
+
+  /**
+   * Automatically hibernates long-idle hidden background renderers (preserving their last URL)
+   * while keeping up to `maxWarmHidden` most-recent hidden platform warm for fast back/forth switching.
+   */
+  public pruneIdleBackgroundViews(
+    maxIdleMs: number = 45_000,
+    maxWarmHidden: number = 1,
+    overflowGraceMs: number = 15_000
+  ): number {
+    if (!this.platformViewVisible || this.viewMode !== 'platform') return 0;
+    if (!this.mainWindow || this.mainWindow.isDestroyed()) return 0;
+
+    const keepIds = this.getProtectedPlatforms();
+    const now = Date.now();
+    const hiddenEntries: Array<{ platform: PlatformId; hiddenAt: number }> = [];
+    for (const p of this.platformViews.keys()) {
+      if (keepIds.has(p)) continue;
+      hiddenEntries.push({ platform: p, hiddenAt: this.viewLastHiddenAt.get(p) ?? now });
+    }
+    hiddenEntries.sort((a, b) => b.hiddenAt - a.hiddenAt);
+
+    let released = 0;
+    for (let i = 0; i < hiddenEntries.length; i++) {
+      const { platform, hiddenAt } = hiddenEntries[i];
+      const threshold = i >= maxWarmHidden ? overflowGraceMs : maxIdleMs;
+      if (now - hiddenAt >= threshold) {
+        if (this.releaseSingleView(platform)) {
+          released++;
+        }
+      }
+    }
+    return released;
+  }
+
+  /**
+   * Recovers visible WebContentsView compositor surfaces after a GPU process exit/reset.
+   */
+  public recoverFromGpuCrash(): void {
+    if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
+    this.lastViewPlacement.clear();
+    const keepIds = this.getProtectedPlatforms();
+    for (const p of keepIds) {
+      const view = this.platformViews.getRaw(p);
+      if (!view) continue;
+      if (view.webContents.isCrashed?.()) {
+        this.releaseSingleView(p, true);
+        this.ensureView(p, true);
+      } else if (typeof (view.webContents as any).invalidate === 'function') {
+        try {
+          (view.webContents as any).invalidate();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.updateViewPlacement();
   }
 
   // Navigation commands for active platform / focused pane
@@ -1559,6 +1720,10 @@ export class PlatformManager {
   }
 
   public destroy(): void {
+    if (this.idleCleanupTimer) {
+      clearInterval(this.idleCleanupTimer);
+      this.idleCleanupTimer = null;
+    }
     for (const view of this.platformViews.values()) {
       try {
         if (this.mainWindow && !this.mainWindow.isDestroyed()) {

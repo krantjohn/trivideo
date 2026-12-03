@@ -19,6 +19,24 @@ const DownloadModal = React.lazy(() =>
 const DownloadProgressBar = React.lazy(() =>
   import('./components/DownloadModal').then((m) => ({ default: m.DownloadProgressBar }))
 );
+
+const ModalLoadingFallback = (
+  <div
+    style={{
+      position: 'fixed',
+      inset: 0,
+      backgroundColor: 'rgba(0, 0, 0, 0.55)',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      zIndex: 110,
+      color: 'var(--text-secondary)',
+      fontSize: '13px',
+    }}
+  >
+    正在加载界面...
+  </div>
+);
 import {
   PlatformId,
   PlatformConfig,
@@ -103,6 +121,7 @@ export const App: React.FC = () => {
   const [isUpdatePromptOpen, setIsUpdatePromptOpen] = useState(false);
   const [isAutoDownloading, setIsAutoDownloading] = useState(false);
   const [autoDownloadProgress, setAutoDownloadProgress] = useState<{ percent: number; transferred: number; total: number } | null>(null);
+  const [isBootstrapReady, setIsBootstrapReady] = useState(false);
 
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('single');
   const [splitConfig, setSplitConfig] = useState<SplitConfig>({
@@ -175,10 +194,7 @@ export const App: React.FC = () => {
           }
           setSidebarCollapsed(Boolean(loadedSettings.sidebarCollapsed));
           if (loadedSettings.platformSetupCompleted === false) {
-            lastViewVisibleRef.current = false;
             setIsWizardOpen(true);
-          } else {
-            lastViewVisibleRef.current = true;
           }
           if (loadedSettings.lastPlatform) {
             setActivePlatform(loadedSettings.lastPlatform);
@@ -191,6 +207,9 @@ export const App: React.FC = () => {
         }
       } catch (err) {
         console.error('Initialization error:', err);
+      } finally {
+        bootstrapResolvedRef.current = true;
+        setIsBootstrapReady(true);
       }
     }
     init();
@@ -282,10 +301,20 @@ export const App: React.FC = () => {
     };
   }, [isSettingsOpen, isSessionsTabOpen]);
 
+  // Pre-warm lazy modal/split chunks shortly after initial render so opening them never flashes dark backdrop
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      import('./components/DownloadModal').catch(() => {});
+      import('./components/SettingsModal').catch(() => {});
+      import('./components/SplitView').catch(() => {});
+    }, 2200);
+    return () => clearTimeout(timer);
+  }, []);
+
   // Manage WebContentsView visibility when settings modal, wizard, download panel, or update prompt toggles
   useEffect(() => {
     const visible = !isSettingsOpen && !isWizardOpen && !isDownloadModalOpen && !isUpdatePromptOpen;
-    if (!bootstrapResolvedRef.current && visible) {
+    if (!isBootstrapReady && visible) {
       return;
     }
     if (lastViewVisibleRef.current === visible) {
@@ -293,19 +322,22 @@ export const App: React.FC = () => {
     }
     lastViewVisibleRef.current = visible;
     triVideoService.setPlatformViewVisible(visible);
-  }, [isSettingsOpen, isWizardOpen, isDownloadModalOpen, isUpdatePromptOpen]);
+  }, [isBootstrapReady, isSettingsOpen, isWizardOpen, isDownloadModalOpen, isUpdatePromptOpen]);
 
-  // Handle Escape key at app level when in fullscreen
+  // Handle Escape key to dismiss update prompt or exit fullscreen
   useEffect(() => {
-    if (!isFullscreen) return;
+    if (!isFullscreen && !isUpdatePromptOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key !== 'Escape') return;
+      if (isUpdatePromptOpen && !isAutoDownloading) {
+        setIsUpdatePromptOpen(false);
+      } else if (isFullscreen) {
         triVideoService.exitFullscreen();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isFullscreen]);
+  }, [isFullscreen, isUpdatePromptOpen, isAutoDownloading]);
 
   // Sync content bounds to WebContentsView whenever layout or viewport size changes
   const updateContentBounds = useCallback(() => {
@@ -318,6 +350,10 @@ export const App: React.FC = () => {
       width: Math.round(rect.width),
       height: Math.round(rect.height),
     };
+    // Ignore minimized / transient 0x0 viewport rects so active WebContentsView bounds never collapse
+    if (next.width < 100 || next.height < 100) {
+      return;
+    }
     const prev = lastBoundsRef.current;
     if (
       prev &&
@@ -340,7 +376,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     updateContentBounds();
     const handleResize = () => updateContentBounds();
+    const handleVisibility = () => {
+      if (!document.hidden) {
+        updateContentBounds();
+      }
+    };
     window.addEventListener('resize', handleResize);
+    window.addEventListener('focus', handleResize);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     const ro = new ResizeObserver(() => {
       updateContentBounds();
@@ -351,6 +394,8 @@ export const App: React.FC = () => {
 
     return () => {
       window.removeEventListener('resize', handleResize);
+      window.removeEventListener('focus', handleResize);
+      document.removeEventListener('visibilitychange', handleVisibility);
       ro.disconnect();
     };
   }, [updateContentBounds, sidebarCollapsed, viewMode]);
@@ -503,6 +548,10 @@ export const App: React.FC = () => {
     setViewMode('platform');
     await triVideoService.switchPlatform(p);
     await triVideoService.setViewMode('platform');
+    if (!isSettingsOpen && !isWizardOpen && !isDownloadModalOpen && !isUpdatePromptOpen) {
+      lastViewVisibleRef.current = true;
+      triVideoService.setPlatformViewVisible(true);
+    }
     setTimeout(updateContentBounds, 50);
   };
 
@@ -649,8 +698,12 @@ export const App: React.FC = () => {
         : splitConfig.focusedPaneId ||
           (splitConfig.focusedPane === 'right' ? 'pane-2' : 'pane-1');
     setSelectedDownloadPane(resolvedPane);
-    // Sniff while WebContentsView is still mounted so DOM rect checks are accurate
-    await handleSniffMedia(resolvedPane);
+    // Sniff while WebContentsView is still mounted so DOM rect checks are accurate,
+    // bounded to 1600ms so a sluggish site main-thread cannot stall opening the modal.
+    await Promise.race([
+      handleSniffMedia(resolvedPane),
+      new Promise<void>((resolve) => setTimeout(resolve, 1600)),
+    ]);
     setIsDownloadModalOpen(true);
   };
 
@@ -710,8 +763,19 @@ export const App: React.FC = () => {
   const currentPlatformConfig = platforms.find((p) => p.id === activePlatform) || platforms[0];
   const activeBgUrl = settings.customBgEnabled ? resolveWallpaperUrl(settings.customBgImage) : '';
 
+  const handleChromeClickCapture = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    const btn = target?.closest('button');
+    if (!btn) return;
+    // Do not steal focus from buttons inside interactive modals
+    if (btn.closest('[role="dialog"], .settings-modal-dialog, .onboarding-modal-dialog')) return;
+    requestAnimationFrame(() => {
+      btn.blur();
+    });
+  }, []);
+
   return (
-    <div className="app-container" style={{ position: 'relative' }}>
+    <div className="app-container" style={{ position: 'relative' }} onClickCapture={handleChromeClickCapture}>
       {/* Custom Background & Frosted Acrylic Layer */}
       {settings.customBgEnabled && activeBgUrl && (
         <div
@@ -847,7 +911,7 @@ export const App: React.FC = () => {
 
       {/* Single-Item Media Sniff & Download Options Modal */}
       {isDownloadModalOpen && (
-        <Suspense fallback={null}>
+        <Suspense fallback={ModalLoadingFallback}>
           <DownloadModal
             isOpen={isDownloadModalOpen}
             onClose={() => setIsDownloadModalOpen(false)}
@@ -871,7 +935,7 @@ export const App: React.FC = () => {
 
       {/* Settings Modal */}
       {isSettingsOpen && (
-        <Suspense fallback={null}>
+        <Suspense fallback={ModalLoadingFallback}>
           <SettingsModal
             isOpen={isSettingsOpen}
             onClose={() => setIsSettingsOpen(false)}
@@ -1082,7 +1146,7 @@ export const App: React.FC = () => {
 
       {/* First-launch Setup Wizard */}
       {isWizardOpen && (
-        <Suspense fallback={null}>
+        <Suspense fallback={ModalLoadingFallback}>
           <OnboardingModal
             isOpen={isWizardOpen}
             platforms={platforms}

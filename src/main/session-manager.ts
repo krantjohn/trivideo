@@ -5,9 +5,19 @@ import { PLATFORM_CONFIGS } from './platform-config';
 const CHROME_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+// Pure telemetry/extension-probe URLs that waste proxy sockets & main-thread JS without affecting playback or login
+const NOISE_BLOCK_URLS = [
+  'chrome-extension://*/*',
+  '*://mcs.zijieapi.com/*',
+  '*://mon.zijieapi.com/*',
+  '*://data.bilibili.com/*',
+  '*://cm.bilibili.com/*',
+];
+
 export class SessionManager {
   private sessions: Map<PlatformId, Session> = new Map();
   private sessionCreatedCallbacks: Array<(platform: PlatformId, ses: Session) => void> = [];
+  private noiseFilteredSessions: WeakSet<object> = new WeakSet();
 
   constructor() {
     // Lazy initialization: sessions are opened on-demand per platform in getSession()
@@ -44,6 +54,9 @@ export class SessionManager {
       console.log(`[${platform}] Download requested: ${item.getFilename()}`);
     });
 
+    // Attach C++-filtered request noise cancellation (only when Electron supports filter+listener)
+    this.installNetworkNoiseFilter(ses);
+
     this.sessions.set(platform, ses);
     for (const cb of this.sessionCreatedCallbacks) {
       try {
@@ -53,6 +66,22 @@ export class SessionManager {
       }
     }
     return ses;
+  }
+
+  private installNetworkNoiseFilter(ses: Session): void {
+    if (!ses || this.noiseFilteredSessions.has(ses as unknown as object)) return;
+    const wr = (ses as any).webRequest;
+    if (!wr || typeof wr.onBeforeRequest !== 'function' || wr.onBeforeRequest.length < 2) {
+      return;
+    }
+    try {
+      this.noiseFilteredSessions.add(ses as unknown as object);
+      wr.onBeforeRequest({ urls: NOISE_BLOCK_URLS }, (_details: unknown, callback: (resp: { cancel?: boolean }) => void) => {
+        callback({ cancel: true });
+      });
+    } catch {
+      // Ignore if session webRequest cannot attach filter in mock/test environments
+    }
   }
 
   public getSession(platform: PlatformId): Session {

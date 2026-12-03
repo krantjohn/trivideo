@@ -22,10 +22,15 @@ if (!gotTheLock) {
     }
   });
 
-  // Apply Chromium network & cache performance switches early (before app.whenReady)
+  // Apply Chromium network, GPU stability & cache performance switches early (before app.whenReady)
   // 1. Disable QUIC/HTTP3 to prevent UDP handshake stalls behind local HTTP proxies & domestic CDNs
   app.commandLine.appendSwitch('disable-quic');
-  // 2. Cap per-partition HTTP/media cache so SimpleCache indices stay fast and lean
+  // 2. Disable Chrome background service traffic competing for proxy/network sockets
+  app.commandLine.appendSwitch('disable-background-networking');
+  // 3. Disable Win32 native occlusion heuristics & experimental GPU backends (prevents false
+  //    gray-black blanking on multi-adapter/virtual-display laptops and GPU state stalls)
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,Vulkan,UseSkiaGraphite');
+  // 4. Cap per-partition HTTP/media cache so SimpleCache indices stay fast and lean
   app.commandLine.appendSwitch('disk-cache-size', String(150 * 1024 * 1024));
   app.commandLine.appendSwitch('media-cache-size', String(100 * 1024 * 1024));
 
@@ -87,6 +92,13 @@ if (!gotTheLock) {
 
   app.whenReady().then(() => {
     createAppSession();
+
+    app.on('child-process-gone', (_event, details) => {
+      if (details.type === 'GPU') {
+        console.warn(`[Main] GPU process exited (${details.reason}); recovering active platform views`);
+        platformManager?.recoverFromGpuCrash();
+      }
+    });
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {

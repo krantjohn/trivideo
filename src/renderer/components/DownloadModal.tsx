@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Download,
   Video,
@@ -66,6 +66,17 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
 }) => {
   const [engineChoice, setEngineChoice] = useState<'auto' | MediaEngineType>('auto');
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   const getPlatformConfig = (pid?: PlatformId) =>
@@ -113,6 +124,8 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         data-id="download-options-modal"
         style={{
           width: '540px',
