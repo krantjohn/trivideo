@@ -27,10 +27,16 @@ if (!gotTheLock) {
   app.commandLine.appendSwitch('disable-quic');
   // 2. Disable Chrome background service traffic competing for proxy/network sockets
   app.commandLine.appendSwitch('disable-background-networking');
-  // 3. Disable Win32 native occlusion heuristics & experimental GPU backends (prevents false
-  //    gray-black blanking on multi-adapter/virtual-display laptops and GPU state stalls)
-  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion,Vulkan,UseSkiaGraphite');
-  // 4. Cap per-partition HTTP/media cache so SimpleCache indices stay fast and lean
+  // 3. Disable DirectComposition & MPO video overlays on Windows (fixes Intel/hybrid-GPU
+  //    WebContentsView blanking to #121316 until backgrounded/refocused)
+  app.commandLine.appendSwitch('disable-direct-composition');
+  app.commandLine.appendSwitch('disable-direct-composition-video-overlays');
+  // 4. Disable Win32 native occlusion heuristics & experimental GPU backends/overlays
+  app.commandLine.appendSwitch(
+    'disable-features',
+    'CalculateNativeWinOcclusion,Vulkan,UseSkiaGraphite,DirectCompositionVideoOverlays'
+  );
+  // 5. Cap per-partition HTTP/media cache so SimpleCache indices stay fast and lean
   app.commandLine.appendSwitch('disk-cache-size', String(150 * 1024 * 1024));
   app.commandLine.appendSwitch('media-cache-size', String(100 * 1024 * 1024));
 

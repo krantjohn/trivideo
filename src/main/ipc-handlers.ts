@@ -197,6 +197,9 @@ export function registerIpcHandlers(
     if (updated.enabledPlatformIds) {
       platformManager.updateEnabledPlatforms(updated.enabledPlatformIds);
     }
+    if (partial.theme) {
+      platformManager.syncThemeBackground(updated.theme);
+    }
     return updated;
   });
 

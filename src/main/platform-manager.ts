@@ -2,6 +2,7 @@ import { BrowserWindow, WebContentsView, shell } from 'electron';
 import { PLATFORM_CONFIGS, isUrlAllowedForPlatform, getPlatformForUrl } from './platform-config';
 import { SessionManager } from './session-manager';
 import { StorageManager } from './storage';
+import { THEME_BG_COLORS } from './window';
 import {
   PlatformId,
   PlatformConfig,
@@ -14,6 +15,7 @@ import {
   SplitConfig,
   SplitBounds,
   PaneInfo,
+  ThemeId,
 } from '../types';
 
 class LazyPlatformViewsMap extends Map<PlatformId, WebContentsView> {
@@ -273,6 +275,10 @@ export class PlatformManager {
       },
     });
 
+    // Give each WebContentsView an explicit opaque background matching the active theme so
+    // Windows compositor focus/layer transitions never bleed transparent black/gray frames
+    this.applyViewBackgroundColor(view, this.storageManager.getSettings().theme);
+
     // Hook navigation and safety events
     this.setupViewEvents(platform, view);
 
@@ -349,6 +355,9 @@ export class PlatformManager {
         const activeView = this.platformViews.getRaw(this.activePlatform);
         if (activeView) {
           activeView.webContents.setAudioMuted(false);
+        }
+        if (this.platformViewVisible && !this.mainWindow.isMinimized()) {
+          this.invalidateVisibleViews();
         }
       }
     });
@@ -1008,8 +1017,12 @@ export class PlatformManager {
       (view as any).setVisible(target.visible);
     }
 
-    if (!prev || prev.x !== rx || prev.y !== ry || prev.width !== rw || prev.height !== rh) {
+    const becameVisible = target.attached && (!actualAttached || prev?.visible === false);
+    if (becameVisible || !prev || prev.x !== rx || prev.y !== ry || prev.width !== rw || prev.height !== rh) {
       view.setBounds({ x: rx, y: ry, width: rw, height: rh });
+    }
+    if (becameVisible) {
+      this.invalidateView(view);
     }
 
     this.lastViewPlacement.set(platform, {
@@ -1644,6 +1657,41 @@ export class PlatformManager {
     return released;
   }
 
+  private applyViewBackgroundColor(view: WebContentsView, theme?: ThemeId): void {
+    if (typeof (view as any).setBackgroundColor !== 'function') return;
+    const bg = (theme && THEME_BG_COLORS[theme]) || THEME_BG_COLORS.dark;
+    try {
+      (view as any).setBackgroundColor(bg);
+    } catch {
+      // ignore
+    }
+  }
+
+  public syncThemeBackground(theme?: ThemeId): void {
+    const resolvedTheme = theme || this.storageManager.getSettings().theme || 'dark';
+    for (const view of this.platformViews.values()) {
+      this.applyViewBackgroundColor(view, resolvedTheme);
+    }
+  }
+
+  private invalidateView(view?: WebContentsView): void {
+    if (!view || view.webContents.isDestroyed?.()) return;
+    const wcAny = view.webContents as any;
+    if (typeof wcAny.invalidate === 'function') {
+      try {
+        wcAny.invalidate();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public invalidateVisibleViews(): void {
+    for (const p of this.getProtectedPlatforms()) {
+      this.invalidateView(this.platformViews.getRaw(p));
+    }
+  }
+
   /**
    * Recovers visible WebContentsView compositor surfaces after a GPU process exit/reset.
    */
@@ -1657,12 +1705,8 @@ export class PlatformManager {
       if (view.webContents.isCrashed?.()) {
         this.releaseSingleView(p, true);
         this.ensureView(p, true);
-      } else if (typeof (view.webContents as any).invalidate === 'function') {
-        try {
-          (view.webContents as any).invalidate();
-        } catch {
-          // ignore
-        }
+      } else {
+        this.invalidateView(view);
       }
     }
     this.updateViewPlacement();

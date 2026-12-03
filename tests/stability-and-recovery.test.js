@@ -59,10 +59,12 @@ class MockWebContentsView {
     this.webContents = new MockWebContents();
     this.bounds = { x: 0, y: 0, width: 0, height: 0 };
     this.visible = true;
+    this.backgroundColor = '';
   }
   setBounds(b) { this.bounds = b; }
   getBounds() { return this.bounds; }
   setVisible(v) { this.visible = v; }
+  setBackgroundColor(c) { this.backgroundColor = c; }
 }
 
 class MockContentView {
@@ -282,6 +284,8 @@ test('UI & Main Overlay Guards: SplitView blur/Esc, DownloadModal Esc, App 0x0/f
   const dlTsx = fs.readFileSync(path.join(root, 'src/renderer/components/DownloadModal.tsx'), 'utf8');
 
   assert.ok(mainTs.includes('CalculateNativeWinOcclusion'));
+  assert.ok(mainTs.includes('disable-direct-composition'));
+  assert.ok(mainTs.includes('DirectCompositionVideoOverlays'));
   assert.ok(mainTs.includes("child-process-gone"));
   assert.ok(appTsx.includes('next.width < 100 || next.height < 100'));
   assert.ok(appTsx.includes('handleChromeClickCapture'));
@@ -290,4 +294,23 @@ test('UI & Main Overlay Guards: SplitView blur/Esc, DownloadModal Esc, App 0x0/f
   assert.ok(splitTsx.includes("addEventListener('blur', handleMouseUp)"));
   assert.ok(splitTsx.includes("addEventListener('pointercancel', handleMouseUp)"));
   assert.ok(dlTsx.includes("e.key === 'Escape'"));
+});
+
+test('WebContentsView Compositor Resilience: opaque backgroundColor and focus/attach invalidation', () => {
+  const storage = new StorageManager(getTempStoragePath('trivideo-compositor'));
+  storage.updateSettings({ platformSetupCompleted: true, lastPlatform: 'douyin', theme: 'dark' });
+  const win = new MockBrowserWindow();
+  const pm = new PlatformManager(win, new SessionManager(), storage, { deferInitialLoad: true });
+  pm.loadInitialViews();
+
+  const dyView = pm.platformViews.getRaw('douyin');
+  assert.equal(dyView.backgroundColor, '#121316');
+
+  pm.syncThemeBackground('light');
+  assert.equal(dyView.backgroundColor, '#f6f7fa');
+
+  const beforeInv = dyView.webContents.invalidated;
+  win.emit('focus');
+  assert.ok(dyView.webContents.invalidated > beforeInv, 'Window focus must trigger repaint invalidation on visible view');
+  pm.destroy();
 });

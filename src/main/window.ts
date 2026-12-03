@@ -176,7 +176,7 @@ export function attachWindowBoundsPersistence(
   };
 }
 
-const THEME_BG_COLORS: Record<string, string> = {
+export const THEME_BG_COLORS: Record<string, string> = {
   dark: '#121316',
   light: '#f6f7fa',
   cat: '#fdf6ee',
