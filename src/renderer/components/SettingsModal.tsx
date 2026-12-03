@@ -1074,6 +1074,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {settings.muteOnBackground ? '已开启' : '已关闭'}
                     </button>
                   </div>
+
+                  {/* 5. Remember window size & position */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '12px 14px',
+                      borderRadius: 'var(--radius-md)',
+                      backgroundColor: 'var(--bg-surface)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                        记住窗口大小与位置
+                      </div>
+                      <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                        重启软件后自动恢复上次退出时的窗口尺寸、位置与最大化状态
+                      </div>
+                    </div>
+                    <button
+                      onClick={() =>
+                        onUpdateSettings({ rememberWindowSize: settings.rememberWindowSize === false })
+                      }
+                      style={{
+                        padding: '5px 14px',
+                        borderRadius: 'var(--radius-full)',
+                        backgroundColor:
+                          settings.rememberWindowSize !== false
+                            ? 'var(--accent-primary)'
+                            : 'var(--bg-surface-active)',
+                        color: settings.rememberWindowSize !== false ? '#fff' : 'var(--text-muted)',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                      }}
+                    >
+                      {settings.rememberWindowSize !== false ? '已开启' : '已关闭'}
+                    </button>
+                  </div>
                 </div>
               );
             })()}

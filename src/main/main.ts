@@ -40,7 +40,8 @@ if (!gotTheLock) {
   const createAppSession = (): void => {
     const { StorageManager: StorageCls } = require('./storage') as typeof import('./storage');
     const { SessionManager: SessionCls } = require('./session-manager') as typeof import('./session-manager');
-    const { createMainWindow, loadMainWindow } = require('./window') as typeof import('./window');
+    const { createMainWindow, loadMainWindow, attachWindowBoundsPersistence } =
+      require('./window') as typeof import('./window');
     const { PlatformManager: PlatformCls } = require('./platform-manager') as typeof import('./platform-manager');
     const { registerIpcHandlers } = require('./ipc-handlers') as typeof import('./ipc-handlers');
 
@@ -51,10 +52,16 @@ if (!gotTheLock) {
     mainWindow = createMainWindow({
       theme: initialSettings.theme,
       sidebarCollapsed: initialSettings.sidebarCollapsed,
+      windowBounds: initialSettings.windowBounds,
+      rememberWindowSize: initialSettings.rememberWindowSize,
       autoLoad: false,
     });
     platformManager = new PlatformCls(mainWindow, sessionManager, storageManager, {
       deferInitialLoad: true,
+    });
+    attachWindowBoundsPersistence(mainWindow, storageManager, {
+      isHtmlFullscreen: () => Boolean(platformManager?.getIsFullscreen()),
+      getWasMaximizedBeforeFullscreen: () => Boolean(platformManager?.getWasMaximizedBeforeFullscreen()),
     });
 
     const { ensureMediaDownloader } = registerIpcHandlers(

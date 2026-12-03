@@ -7,6 +7,7 @@ import {
   HistoryItem,
   AppSettings,
   PlatformId,
+  WindowBounds,
 } from '../types';
 
 export const ALL_PLATFORM_IDS: PlatformId[] = ['bilibili', 'douyin', 'xiaohongshu', 'youtube', 'kuaishou'];
@@ -19,6 +20,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   clearCacheOnExit: false,
   userAgentType: 'chrome',
   muteOnBackground: false,
+  rememberWindowSize: true,
   enabledPlatformIds: [...ALL_PLATFORM_IDS],
   platformSetupCompleted: false,
   customBgEnabled: false,
@@ -52,6 +54,27 @@ export class StorageManager {
     return valid.length > 0 ? valid : [...ALL_PLATFORM_IDS];
   }
 
+  public sanitizeWindowBounds(raw?: any): WindowBounds | undefined {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const width = Number(raw.width);
+    const height = Number(raw.height);
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width < 400 || height < 300) {
+      return undefined;
+    }
+    const sanitized: WindowBounds = {
+      width: Math.max(1024, Math.round(width)),
+      height: Math.max(650, Math.round(height)),
+      isMaximized: Boolean(raw.isMaximized),
+    };
+    const x = raw.x !== undefined ? Number(raw.x) : NaN;
+    const y = raw.y !== undefined ? Number(raw.y) : NaN;
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      sanitized.x = Math.round(x);
+      sanitized.y = Math.round(y);
+    }
+    return sanitized;
+  }
+
   private loadData(): TriVideoStorageData {
     try {
       if (fs.existsSync(this.filePath)) {
@@ -79,6 +102,11 @@ export class StorageManager {
           settings: {
             ...DEFAULT_SETTINGS,
             ...parsedSettings,
+            rememberWindowSize:
+              typeof parsedSettings.rememberWindowSize === 'boolean'
+                ? parsedSettings.rememberWindowSize
+                : DEFAULT_SETTINGS.rememberWindowSize,
+            windowBounds: this.sanitizeWindowBounds(parsedSettings.windowBounds),
             platformSetupCompleted,
             enabledPlatformIds,
             lastPlatform,
@@ -323,6 +351,12 @@ export class StorageManager {
     }
     if (partial.customBgOpacity !== undefined) {
       nextSettings.customBgOpacity = Math.max(0, Math.min(1, Number(partial.customBgOpacity) || 0));
+    }
+    if (partial.windowBounds !== undefined) {
+      nextSettings.windowBounds = this.sanitizeWindowBounds(partial.windowBounds);
+    }
+    if (partial.rememberWindowSize !== undefined) {
+      nextSettings.rememberWindowSize = Boolean(partial.rememberWindowSize);
     }
     this.data.settings = nextSettings;
     return nextSettings;

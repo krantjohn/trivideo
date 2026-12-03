@@ -85,6 +85,14 @@ export type ThemeId =
   | 'adventure'
   | 'system';
 
+export interface WindowBounds {
+  width: number;
+  height: number;
+  x?: number;
+  y?: number;
+  isMaximized?: boolean;
+}
+
 export interface AppSettings {
   theme: ThemeId;
   lastPlatform: PlatformId;
@@ -94,6 +102,8 @@ export interface AppSettings {
   userAgentType: 'default' | 'chrome' | 'edge';
   customUserAgent?: string;
   muteOnBackground?: boolean;
+  rememberWindowSize?: boolean;
+  windowBounds?: WindowBounds;
   enabledPlatformIds?: PlatformId[];
   platformSetupCompleted?: boolean;
   splitConfig?: SplitConfig;
