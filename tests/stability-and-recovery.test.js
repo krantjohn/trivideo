@@ -284,8 +284,7 @@ test('UI & Main Overlay Guards: SplitView blur/Esc, DownloadModal Esc, App 0x0/f
   const dlTsx = fs.readFileSync(path.join(root, 'src/renderer/components/DownloadModal.tsx'), 'utf8');
 
   assert.ok(mainTs.includes('CalculateNativeWinOcclusion'));
-  assert.ok(mainTs.includes('disable-direct-composition'));
-  assert.ok(mainTs.includes('DirectCompositionVideoOverlays'));
+  assert.ok(mainTs.includes("'use-angle', 'gl'"));
   assert.ok(mainTs.includes("child-process-gone"));
   assert.ok(appTsx.includes('next.width < 100 || next.height < 100'));
   assert.ok(appTsx.includes('handleChromeClickCapture'));

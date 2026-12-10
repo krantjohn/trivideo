@@ -27,14 +27,17 @@ if (!gotTheLock) {
   app.commandLine.appendSwitch('disable-quic');
   // 2. Disable Chrome background service traffic competing for proxy/network sockets
   app.commandLine.appendSwitch('disable-background-networking');
-  // 3. Disable DirectComposition & MPO video overlays on Windows (fixes Intel/hybrid-GPU
-  //    WebContentsView blanking to #121316 until backgrounded/refocused)
-  app.commandLine.appendSwitch('disable-direct-composition');
-  app.commandLine.appendSwitch('disable-direct-composition-video-overlays');
-  // 4. Disable Win32 native occlusion heuristics & experimental GPU backends/overlays
+  // 3. On Windows, use ANGLE OpenGL backend instead of D3D11 DirectComposition:
+  //    In Chromium 130 / Electron 33 on Win11 + Intel UHD, DirectComposition / MPO overlays
+  //    frequently drop child WebContentsView frames to #121316 during video scrolling until backgrounded.
+  //    ANGLE gl sets directComposition=false & supportsOverlays=false while keeping hardware video_decode.
+  if (process.platform === 'win32') {
+    app.commandLine.appendSwitch('use-angle', 'gl');
+  }
+  // 4. Disable Win32 native occlusion heuristics & experimental GPU backends
   app.commandLine.appendSwitch(
     'disable-features',
-    'CalculateNativeWinOcclusion,Vulkan,UseSkiaGraphite,DirectCompositionVideoOverlays'
+    'CalculateNativeWinOcclusion,Vulkan,UseSkiaGraphite'
   );
   // 5. Cap per-partition HTTP/media cache so SimpleCache indices stay fast and lean
   app.commandLine.appendSwitch('disk-cache-size', String(150 * 1024 * 1024));
