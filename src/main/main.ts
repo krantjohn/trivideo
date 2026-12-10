@@ -27,12 +27,15 @@ if (!gotTheLock) {
   app.commandLine.appendSwitch('disable-quic');
   // 2. Disable Chrome background service traffic competing for proxy/network sockets
   app.commandLine.appendSwitch('disable-background-networking');
-  // 3. On Windows, use ANGLE OpenGL backend instead of D3D11 DirectComposition:
-  //    In Chromium 130 / Electron 33 on Win11 + Intel UHD, DirectComposition / MPO overlays
-  //    frequently drop child WebContentsView frames to #121316 during video scrolling until backgrounded.
-  //    ANGLE gl sets directComposition=false & supportsOverlays=false while keeping hardware video_decode.
+  // 3. On Windows, disable DirectComposition via Chromium's underscore GPU driver workaround flag:
+  //    - Hyphenated --disable-direct-composition does not exist in Chromium 130 (silently ignored).
+  //    - --use-angle=gl disables D3D11VideoDecoder and drops HEVC/H.265 (hev1/hvc1) support completely,
+  //      breaking Douyin H.265 video streams ("不支持的音频/视频格式").
+  //    - --disable_direct_composition=1 keeps ANGLE D3D11 + full hardware video decode (H.264/HEVC/VP9/AV1/AAC)
+  //      while setting directComposition=false & supportsOverlays=false, preventing child WebContentsView
+  //      video-scrolling frame drop (#121316) and WaitForGetOffsetInRange GPU state errors.
   if (process.platform === 'win32') {
-    app.commandLine.appendSwitch('use-angle', 'gl');
+    app.commandLine.appendSwitch('disable_direct_composition', '1');
   }
   // 4. Disable Win32 native occlusion heuristics & experimental GPU backends
   app.commandLine.appendSwitch(
