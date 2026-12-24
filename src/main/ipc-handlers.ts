@@ -43,10 +43,6 @@ export function registerIpcHandlers(
     return platformManager.openUrlInPlatform(platform, url, paneId);
   });
 
-  ipcMain.handle('platform:captureBackdrop', async () => {
-    return platformManager.captureActiveBackdropSnapshot();
-  });
-
   ipcMain.handle('platform:getActive', async () => {
     return platformManager.getActivePlatform();
   });
@@ -61,6 +57,10 @@ export function registerIpcHandlers(
 
   ipcMain.handle('platform:setViewMode', async (_, mode: ViewMode) => {
     platformManager.setViewMode(mode);
+  });
+
+  ipcMain.handle('platform:setDrawerReserve', async (_, widthPx: number) => {
+    platformManager.setDrawerReserveWidth(widthPx);
   });
 
   ipcMain.handle('platform:setVisible', async (_, visible: boolean) => {

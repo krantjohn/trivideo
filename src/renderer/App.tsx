@@ -122,7 +122,6 @@ export const App: React.FC = () => {
   const [isSessionsTabOpen, setIsSessionsTabOpen] = useState(false);
   const [isWizardOpen, setIsWizardOpen] = useState(false);
   const [isDownloadModalOpen, setIsDownloadModalOpen] = useState(false);
-  const [modalBackdrop, setModalBackdrop] = useState<string | null>(null);
   const [selectedDownloadPane, setSelectedDownloadPane] = useState<string>('pane-1');
   const [sniffedMedia, setSniffedMedia] = useState<SniffedMediaInfo | null>(null);
   const [isSniffingMedia, setIsSniffingMedia] = useState(false);
@@ -341,7 +340,7 @@ export const App: React.FC = () => {
 
   // Manage WebContentsView visibility when settings modal, wizard, download panel, or update prompt toggles
   useEffect(() => {
-    const visible = !isSettingsOpen && !isWizardOpen && !isDownloadModalOpen && !isUpdatePromptOpen;
+    const visible = !isSettingsOpen && !isWizardOpen && !isUpdatePromptOpen || (isDownloadModalOpen && layoutMode === 'single' && viewMode === 'platform');
     if (!isBootstrapReady && visible) {
       return;
     }
@@ -350,7 +349,7 @@ export const App: React.FC = () => {
     }
     lastViewVisibleRef.current = visible;
     triVideoService.setPlatformViewVisible(visible);
-  }, [isBootstrapReady, isSettingsOpen, isWizardOpen, isDownloadModalOpen, isUpdatePromptOpen]);
+  }, [isBootstrapReady, isSettingsOpen, isWizardOpen, isDownloadModalOpen, isUpdatePromptOpen, layoutMode, viewMode]);
 
   // Handle Escape key to dismiss update prompt or exit fullscreen
   useEffect(() => {
@@ -824,26 +823,31 @@ export const App: React.FC = () => {
     }
   };
 
+  // Open right-side Download Drawer: video view stays mounted & VISIBLE the whole time, simply resized
+  // narrower to leave 416px on the right. Closing restores full width — zero hiding, zero blur artifacts.
   const handleOpenDownloadModal = async () => {
+    if (layoutMode === 'single' && viewMode === 'platform' && triVideoService.setDrawerReserveWidth) {
+      try { await triVideoService.setDrawerReserveWidth(416); } catch {}
+      // Ensure view is marked visible (without toggling false first)
+      lastViewVisibleRef.current = true;
+      try { await triVideoService.setPlatformViewVisible(true); } catch {}
+    }
+    setIsDownloadModalOpen(true);
     const resolvedPane =
       layoutMode === 'single'
         ? 'pane-1'
         : splitConfig.focusedPaneId ||
           (splitConfig.focusedPane === 'right' ? 'pane-2' : 'pane-1');
     setSelectedDownloadPane(resolvedPane);
-    // Capture backdrop snapshot FIRST (~28ms) before running heavy DOM/Fiber sniffing on the page,
-    // so sniffing JS execution never starves capturePage's frame commit.
-    try {
-      const shot = await triVideoService.captureBackdropSnapshot?.();
-      if (shot) setModalBackdrop(shot);
-    } catch {}
-    // Sniff while WebContentsView is still mounted so DOM rect checks are accurate,
-    // bounded to 1600ms so a sluggish site main-thread cannot stall opening the modal.
-    await Promise.race([
-      handleSniffMedia(resolvedPane),
-      new Promise<void>((resolve) => setTimeout(resolve, 1600)),
-    ]);
-    setIsDownloadModalOpen(true);
+    handleSniffMedia(resolvedPane);
+  };
+
+  const handleCloseDownloadModal = () => {
+    setIsDownloadModalOpen(false);
+    if (triVideoService.setDrawerReserveWidth) {
+      triVideoService.setDrawerReserveWidth(0).catch(() => {});
+    }
+    setTimeout(updateContentBounds, 60);
   };
 
   const handleSelectDownloadPane = async (paneId: string) => {
@@ -900,6 +904,12 @@ export const App: React.FC = () => {
   const handleCancelMediaDownload = async (taskId: string) => {
     await triVideoService.cancelMediaDownload(taskId);
   };
+
+  useEffect(() => {
+    return () => {
+      if (triVideoService.setDrawerReserveWidth) triVideoService.setDrawerReserveWidth(0).catch(() => {});
+    };
+  }, []);
 
   const isTaskRunning =
     downloadTask?.status === 'downloading' || downloadTask?.status === 'merging';
@@ -1074,8 +1084,8 @@ export const App: React.FC = () => {
         <Suspense fallback={ModalLoadingFallback}>
           <DownloadModal
             isOpen={isDownloadModalOpen}
-            onClose={() => { setIsDownloadModalOpen(false); setModalBackdrop(null); }}
-            backdropImage={modalBackdrop}
+            onClose={handleCloseDownloadModal}
+            drawerMode={layoutMode === 'single' && viewMode === 'platform'}
             layoutMode={layoutMode}
             splitConfig={splitConfig}
             platforms={visiblePlatforms}

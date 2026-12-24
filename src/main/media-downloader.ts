@@ -2656,8 +2656,9 @@ export class MediaDownloader {
   }
 
   private emitProgress(task: MediaDownloadTask): void {
+    const payload = { ...task };
     if (this.mainWindow && !this.mainWindow.isDestroyed() && typeof this.mainWindow.webContents?.send === 'function') {
-      this.mainWindow.webContents.send('media:downloadProgress', { ...task });
+      this.mainWindow.webContents.send('media:downloadProgress', payload);
     }
   }
 

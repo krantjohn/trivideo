@@ -65,6 +65,7 @@ export class PlatformManager {
   private onNavChangeCallback?: (state: NavigationState) => void;
   private navErrors: Map<PlatformId, { errorCode: number; errorDescription: string }> = new Map();
   private platformViewVisible: boolean = true;
+  private drawerReserveWidth: number = 0;
   private isFullscreen: boolean = false;
   private wasMaximizedBeforeFullscreen: boolean = false;
   private onFullscreenChangeCallback?: (isFullscreen: boolean) => void;
@@ -344,19 +345,19 @@ export class PlatformManager {
     if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
 
     this.mainWindow.on('blur', () => {
-      const settings = this.storageManager.getSettings();
-      if (settings.muteOnBackground) {
-        const targets = this.getProtectedPlatforms();
-        for (const p of targets) {
-          const v = this.platformViews.getRaw(p);
-          if (v && !v.webContents.isDestroyed()) v.webContents.setAudioMuted(true);
+      // Ignore blur caused by focusing our own child overlay window (e.g. DownloadModal overlay)
+      setTimeout(() => {
+        const focused = (require('electron').BrowserWindow as typeof import('electron').BrowserWindow).getFocusedWindow();
+        if (focused && focused !== this.mainWindow && !focused.isDestroyed() && (focused.webContents.getURL() || '').includes('overlay=')) {
+          return;
         }
-      }
+        this.applyBackgroundMuteIfEnabled();
+      }, 60);
     });
 
     this.mainWindow.on('focus', () => {
       if (this.viewMode === 'platform') {
-        // Restore intended mute state per placement (in multi-pane non-focused panes stay muted)
+        // Restore intended mute state per placement
         for (const [p, v] of this.platformViews.entries()) {
           if (v.webContents.isDestroyed()) continue;
           const placement = this.lastViewPlacement.get(p);
@@ -366,7 +367,6 @@ export class PlatformManager {
         }
         if (this.platformViewVisible && !this.mainWindow.isMinimized()) {
           this.invalidateVisibleViews();
-          // Nudge placement once so Chromium re-activates compositor frames after regaining focus
           setImmediate(() => this.updateViewPlacement());
         }
       }
@@ -388,6 +388,17 @@ export class PlatformManager {
     this.mainWindow.on('show', () => {
       if (this.platformViewVisible) setImmediate(() => this.invalidateVisibleViews());
     });
+  }
+
+  private applyBackgroundMuteIfEnabled(): void {
+    const settings = this.storageManager.getSettings();
+    if (settings.muteOnBackground) {
+      const targets = this.getProtectedPlatforms();
+      for (const p of targets) {
+        const v = this.platformViews.getRaw(p);
+        if (v && !v.webContents.isDestroyed()) v.webContents.setAudioMuted(true);
+      }
+    }
   }
 
   /**
@@ -1141,14 +1152,17 @@ export class PlatformManager {
       this.ensureView(this.activePlatform, shouldLoadHome);
       for (const [p, view] of this.platformViews.entries()) {
         if (p === this.activePlatform) {
+          const effBounds = this.drawerReserveWidth > 0
+            ? { ...this.singleBounds, width: Math.max(320, Math.round(this.singleBounds.width - this.drawerReserveWidth)) }
+            : this.singleBounds;
           this.applyViewPlacementState(p, view, {
             attached: true,
             visible: true,
             muted: false,
             bgThrottled: false,
-            bounds: this.singleBounds,
+            bounds: effBounds,
           });
-          this.applyAdaptiveZoom(p, this.singleBounds.width);
+          this.applyAdaptiveZoom(p, effBounds.width);
         } else {
           this.applyViewPlacementState(p, view, {
             attached: false,
@@ -1307,6 +1321,17 @@ export class PlatformManager {
     if (this.platformViewVisible === visible) return;
     this.platformViewVisible = visible;
     this.updateViewPlacement();
+  }
+
+  public setDrawerReserveWidth(widthPx: number): void {
+    const clamped = Math.max(0, Math.min(500, Math.round(widthPx || 0)));
+    if (this.drawerReserveWidth === clamped) return;
+    this.drawerReserveWidth = clamped;
+    this.updateViewPlacement();
+  }
+
+  public getDrawerReserveWidth(): number {
+    return this.drawerReserveWidth;
   }
 
   public isPlatformViewVisible(): boolean {
@@ -1897,25 +1922,6 @@ export class PlatformManager {
   }
 
   // Navigation commands for active platform / focused pane
-  public async captureActiveBackdropSnapshot(): Promise<string | null> {
-    try {
-      const target = this.getEffectivePlatform();
-      const view = this.platformViews.getRaw(target);
-      if (!view || view.webContents.isDestroyed?.()) return null;
-      const img = await Promise.race([
-        view.webContents.capturePage(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
-      ]);
-      if (!img || img.isEmpty()) return null;
-      // Downscale to ~960px wide & JPEG q70 so IPC transfer is tiny (~60KB)
-      const resized = img.getSize().width > 960 ? img.resize({ width: 960 }) : img;
-      const jpeg = resized.toJPEG(70);
-      return `data:image/jpeg;base64,${jpeg.toString('base64')}`;
-    } catch {
-      return null;
-    }
-  }
-
   public openUrlInPlatform(platform: PlatformId, url: string, paneId?: string): void {
     if (!PLATFORM_CONFIGS[platform]) return;
     this.bootstrappingDeferred = false;

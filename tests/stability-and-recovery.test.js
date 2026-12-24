@@ -315,3 +315,25 @@ test('WebContentsView Compositor Resilience: opaque backgroundColor and focus/at
   assert.ok(dyView.webContents.invalidated > beforeInv, 'Window focus must trigger repaint invalidation on visible view');
   pm.destroy();
 });
+
+test('Drawer Mode: setDrawerReserveWidth narrows active view bounds without detaching or hiding it', () => {
+  const storage = new StorageManager(getTempStoragePath());
+  storage.updateSettings({ platformSetupCompleted: true, lastPlatform: 'douyin' });
+  const win = new MockBrowserWindow();
+  const pm = new PlatformManager(win, new SessionManager(), storage, { deferInitialLoad: true });
+  pm.loadInitialViews();
+  pm.setContentBounds({ x: 240, y: 56, width: 1200, height: 800 });
+
+  const dyView = pm.platformViews.getRaw('douyin');
+  assert.equal(win.contentView.children.includes(dyView), true);
+  assert.equal(dyView.bounds.width, 1200);
+
+  pm.setDrawerReserveWidth(416);
+  assert.equal(win.contentView.children.includes(dyView), true, 'Drawer must NEVER detach the live video view');
+  assert.equal(dyView.visible, true, 'Drawer must NEVER set view invisible');
+  assert.equal(dyView.bounds.width, 784, 'Active view width narrows by drawer width (1200 - 416)');
+
+  pm.setDrawerReserveWidth(0);
+  assert.equal(dyView.bounds.width, 1200, 'Closing drawer restores exact original width');
+  pm.destroy();
+});

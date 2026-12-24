@@ -230,12 +230,6 @@ export const triVideoService: ElectronAPI = {
     if (isElectron) return window.triVideoAPI.switchPlatform(platform);
     return true;
   },
-  captureBackdropSnapshot: async (): Promise<string | null> => {
-    if (isElectron && window.triVideoAPI.captureBackdropSnapshot) {
-      return window.triVideoAPI.captureBackdropSnapshot();
-    }
-    return null;
-  },
   getPlatforms: async (): Promise<PlatformConfig[]> => {
     if (isElectron) return window.triVideoAPI.getPlatforms();
     return mockPlatforms;
@@ -252,6 +246,11 @@ export const triVideoService: ElectronAPI = {
   },
   setPlatformViewVisible: async (visible: boolean): Promise<void> => {
     if (isElectron) return window.triVideoAPI.setPlatformViewVisible(visible);
+  },
+  setDrawerReserveWidth: async (widthPx: number): Promise<void> => {
+    if (isElectron && window.triVideoAPI.setDrawerReserveWidth) {
+      return window.triVideoAPI.setDrawerReserveWidth(widthPx);
+    }
   },
   searchAll: async (query: string): Promise<BatchSearchResult> => {
     if (isElectron) return window.triVideoAPI.searchAll(query);
