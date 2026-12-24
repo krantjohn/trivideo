@@ -66,21 +66,19 @@ test('UI String Cleanup: Removal of redundant text and deprecated tabs', () => {
   assert.ok(!topNavCode.includes('已登录'), 'TopNav tabs must not contain redundant "已登录" badge');
   assert.ok(!sidebarCode.includes('已登录 · 独立会话保护'), 'Sidebar must not contain "已登录 · 独立会话保护" status pill');
 
-  // 3. "我的收藏" and "播放历史" removed from Sidebar and TopNav
-  assert.ok(!sidebarCode.includes('我的收藏'), 'Sidebar must not contain "我的收藏" button');
+  // 3. Browsing history and deprecated CategoryBar/VideoGrid switches stay removed;
+  //    Enhanced Favorites + Download History (user-requested v2 features) are present via dedicated UI.
   assert.ok(!sidebarCode.includes('播放历史'), 'Sidebar must not contain "播放历史" button');
-  assert.ok(!topNavCode.includes('收藏当前页面'), 'TopNav must not contain bookmark button');
-  assert.ok(!categoryBarCode.includes('收藏夹'), 'CategoryBar must not contain mode switcher for favorites');
+  assert.ok(!topNavCode.includes('收藏当前页面'), 'TopNav must not use legacy bookmark button label');
   assert.ok(!categoryBarCode.includes('原网浏览'), 'CategoryBar must not contain mode switcher for original browse');
+  assert.ok(!appCode.includes('<HistoryView'), 'App.tsx must not render legacy HistoryView');
 
-  // 4. App.tsx does not mount FavoritesView or HistoryView
-  assert.ok(!appCode.includes('<FavoritesView'), 'App.tsx must not render FavoritesView');
-  assert.ok(!appCode.includes('<HistoryView'), 'App.tsx must not render HistoryView');
-
-  // 5. Dead component files completely deleted
-  assert.ok(!fs.existsSync(path.join(__dirname, '../src/renderer/components/FavoritesView.tsx')), 'FavoritesView.tsx must be deleted');
-  assert.ok(!fs.existsSync(path.join(__dirname, '../src/renderer/components/HistoryView.tsx')), 'HistoryView.tsx must be deleted');
-  assert.ok(!fs.existsSync(path.join(__dirname, '../src/renderer/components/VideoGrid.tsx')), 'VideoGrid.tsx must be deleted');
+  // 4. Enhanced FavoritesView, DownloadHistoryPanel, and Bookmark button exist and are mounted
+  assert.ok(fs.existsSync(path.join(__dirname, '../src/renderer/components/FavoritesView.tsx')), 'Enhanced FavoritesView.tsx must exist');
+  assert.ok(fs.existsSync(path.join(__dirname, '../src/renderer/components/DownloadHistoryPanel.tsx')), 'DownloadHistoryPanel.tsx must exist');
+  assert.ok(appCode.includes('<FavoritesView'), 'App.tsx mounts enhanced FavoritesView');
+  assert.ok(topNavCode.includes('btn-bookmark-current'), 'TopNav has one-click bookmark button');
+  assert.ok(!fs.existsSync(path.join(__dirname, '../src/renderer/components/VideoGrid.tsx')), 'Legacy VideoGrid.tsx stays deleted');
 });
 
 test('NSIS Overwrite Upgrade Configuration: electron-builder.yml and installer.nsh validation', () => {

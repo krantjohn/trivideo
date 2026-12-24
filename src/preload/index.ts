@@ -34,6 +34,7 @@ const api: ElectronAPI = {
   },
   // Platform & View Management
   switchPlatform: (platform: PlatformId) => ipcRenderer.invoke('platform:switch', platform),
+  openUrlInPlatform: (platform: PlatformId, url: string, paneId?: string) => ipcRenderer.invoke('platform:openInPlatform', platform, url, paneId),
   getPlatforms: () => ipcRenderer.invoke('platform:getConfigs'),
   getActivePlatform: () => ipcRenderer.invoke('platform:getActive'),
   setContentBounds: (bounds: ContentBounds) => ipcRenderer.invoke('platform:setBounds', bounds),
@@ -83,7 +84,7 @@ const api: ElectronAPI = {
   stopLoading: () => ipcRenderer.invoke('nav:stop'),
   openExternal: (url: string) => ipcRenderer.invoke('nav:openExternal', url),
   getNavigationState: () => ipcRenderer.invoke('nav:getState'),
-  getPageMetadata: () => ipcRenderer.invoke('nav:getPageMeta'),
+  getPageMetadata: (paneId?: string) => ipcRenderer.invoke('nav:getPageMeta', paneId),
   onNavigationStateChange: (callback: (state: NavigationState) => void) => {
     const handler = (_: any, state: NavigationState) => callback(state);
     ipcRenderer.on('nav:stateChanged', handler);
@@ -168,6 +169,11 @@ const api: ElectronAPI = {
   chooseDownloadDirectory: () => ipcRenderer.invoke('media:chooseDownloadDir'),
   setDownloadDirectory: (dir: string | null) => ipcRenderer.invoke('media:setDownloadDir', dir),
   openDownloadFolder: (targetPath?: string) => ipcRenderer.invoke('media:openFolder', targetPath),
+  getDownloadHistory: () => ipcRenderer.invoke('media:getHistory'),
+  clearDownloadHistory: () => ipcRenderer.invoke('media:clearHistory'),
+  removeDownloadHistoryItem: (id: string) => ipcRenderer.invoke('media:removeHistoryItem', id),
+  retryDownload: (id: string) => ipcRenderer.invoke('media:retryDownload', id),
+  openDownloadedFile: (filePath: string) => ipcRenderer.invoke('media:openFile', filePath),
   onMediaDownloadProgress: (callback: (task: MediaDownloadTask) => void) => {
     const handler = (_: any, task: MediaDownloadTask) => callback(task);
     ipcRenderer.on('media:downloadProgress', handler);

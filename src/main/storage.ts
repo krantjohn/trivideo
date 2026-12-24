@@ -8,6 +8,7 @@ import {
   AppSettings,
   PlatformId,
   WindowBounds,
+  DownloadHistoryRecord,
 } from '../types';
 
 export const ALL_PLATFORM_IDS: PlatformId[] = ['bilibili', 'douyin', 'xiaohongshu', 'youtube', 'kuaishou'];
@@ -32,6 +33,7 @@ const DEFAULT_SETTINGS: AppSettings = {
 export class StorageManager {
   private filePath: string;
   private data: TriVideoStorageData;
+  private downloadHistory: DownloadHistoryRecord[] = [];
   private saveGeneration: number = 0;
   private pendingSaveTimer: NodeJS.Timeout | null = null;
   private isDirty: boolean = false;
@@ -44,6 +46,7 @@ export class StorageManager {
       this.filePath = path.join(userDataDir, 'trivideo-data.json');
     }
     this.data = this.loadData();
+    this.loadDownloadHistory();
   }
 
   public sanitizeEnabledPlatforms(platforms?: any): PlatformId[] {
@@ -267,6 +270,7 @@ export class StorageManager {
       id: `bm-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
       createdAt: Date.now(),
     };
+    this.data.bookmarks = this.data.bookmarks.filter((b) => b.url !== newItem.url);
     this.data.bookmarks.unshift(newItem);
     this.saveData();
     return newItem;
@@ -326,6 +330,65 @@ export class StorageManager {
   }
 
   // Settings
+  // Download History (persisted separately from browsing history, max 100 entries)
+  private getDownloadHistoryFile(): string {
+    return this.filePath + '.downloads.json';
+  }
+
+  private loadDownloadHistory(): void {
+    try {
+      const p = this.getDownloadHistoryFile();
+      if (fs.existsSync(p)) {
+        const raw = JSON.parse(fs.readFileSync(p, 'utf-8'));
+        if (Array.isArray(raw)) this.downloadHistory = raw.slice(0, 100);
+      }
+    } catch {
+      this.downloadHistory = [];
+    }
+  }
+
+  private saveDownloadHistoryNow(): void {
+    try {
+      const tmp = this.getDownloadHistoryFile() + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(this.downloadHistory), 'utf-8');
+      fs.renameSync(tmp, this.getDownloadHistoryFile());
+    } catch (err) {
+      console.error('[StorageManager] Failed to save download history:', err);
+    }
+  }
+
+  public getDownloadHistory(): DownloadHistoryRecord[] {
+    return this.downloadHistory.map((r) => ({ ...r, savedFiles: r.savedFiles ? [...r.savedFiles] : undefined }));
+  }
+
+  public upsertDownloadHistory(record: DownloadHistoryRecord): void {
+    const idx = this.downloadHistory.findIndex((r) => r.id === record.id);
+    if (idx >= 0) this.downloadHistory.splice(idx, 1);
+    this.downloadHistory.unshift(record);
+    if (this.downloadHistory.length > 100) this.downloadHistory.length = 100;
+    this.saveDownloadHistoryNow();
+  }
+
+  public getDownloadHistoryRecord(id: string): DownloadHistoryRecord | undefined {
+    const rec = this.downloadHistory.find((r) => r.id === id);
+    return rec ? { ...rec } : undefined;
+  }
+
+  public removeDownloadHistoryItem(id: string): boolean {
+    const before = this.downloadHistory.length;
+    this.downloadHistory = this.downloadHistory.filter((r) => r.id !== id);
+    if (this.downloadHistory.length !== before) {
+      this.saveDownloadHistoryNow();
+      return true;
+    }
+    return false;
+  }
+
+  public clearDownloadHistory(): void {
+    this.downloadHistory = [];
+    this.saveDownloadHistoryNow();
+  }
+
   public getSettings(): AppSettings {
     return { ...this.data.settings };
   }

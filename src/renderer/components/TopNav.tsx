@@ -14,6 +14,7 @@ import {
   Columns3,
   LayoutGrid,
   Download,
+  Star,
 } from 'lucide-react';
 import {
   PlatformId,
@@ -48,6 +49,9 @@ interface TopNavProps {
   theme?: ThemeId;
   onOpenDownloadModal?: () => void;
   isDownloading?: boolean;
+  onToggleBookmarkCurrent?: () => void;
+  isCurrentBookmarked?: boolean;
+  viewIsPlatformMode?: boolean;
 }
 
 export const TopNav: React.FC<TopNavProps> = ({
@@ -71,6 +75,9 @@ export const TopNav: React.FC<TopNavProps> = ({
   theme,
   onOpenDownloadModal,
   isDownloading = false,
+  onToggleBookmarkCurrent,
+  isCurrentBookmarked = false,
+  viewIsPlatformMode = true,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -317,6 +324,35 @@ export const TopNav: React.FC<TopNavProps> = ({
           </button>
         )}
       </div>
+
+      {/* 5A. One-click Bookmark Current Video/Post */}
+      {onToggleBookmarkCurrent && viewIsPlatformMode && (
+        <button
+          type="button"
+          data-id="btn-bookmark-current"
+          onClick={onToggleBookmarkCurrent}
+          title={isCurrentBookmarked ? '已收藏当前作品（点击取消收藏）' : '收藏当前正在看的视频/作品 (Ctrl+D)'}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: '4px',
+            padding: '6px 10px',
+            borderRadius: 'var(--radius-full)',
+            backgroundColor: isCurrentBookmarked ? 'rgba(245, 158, 11, 0.18)' : 'var(--bg-surface)',
+            border: isCurrentBookmarked ? '1px solid #f59e0b' : '1px solid var(--border-normal)',
+            color: isCurrentBookmarked ? '#f59e0b' : 'var(--text-primary)',
+            fontSize: '12px',
+            fontWeight: 600,
+            cursor: 'pointer',
+            flexShrink: 0,
+          }}
+          className="no-drag hover-btn"
+        >
+          <Star size={14} color={isCurrentBookmarked ? '#f59e0b' : '#f59e0b'} fill={isCurrentBookmarked ? '#f59e0b' : 'transparent'} />
+          <span style={{ fontSize: '11px' }}>{isCurrentBookmarked ? '已收藏' : '收藏'}</span>
+        </button>
+      )}
 
       {/* 5B. Single-Item Media Sniff & Watermark-Free Download Trigger */}
       {onOpenDownloadModal && (

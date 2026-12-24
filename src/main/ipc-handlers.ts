@@ -39,6 +39,10 @@ export function registerIpcHandlers(
     return platformManager.switchPlatform(platform);
   });
 
+  ipcMain.handle('platform:openInPlatform', async (_, platform: PlatformId, url: string, paneId?: string) => {
+    return platformManager.openUrlInPlatform(platform, url, paneId);
+  });
+
   ipcMain.handle('platform:getActive', async () => {
     return platformManager.getActivePlatform();
   });
@@ -133,8 +137,8 @@ export function registerIpcHandlers(
     return platformManager.getNavigationState();
   });
 
-  ipcMain.handle('nav:getPageMeta', async () => {
-    return platformManager.extractActivePageMeta();
+  ipcMain.handle('nav:getPageMeta', async (_, paneId?: string) => {
+    return platformManager.extractActivePageMeta(paneId);
   });
 
   // Session & Authentication
@@ -288,6 +292,26 @@ export function registerIpcHandlers(
 
   ipcMain.handle('media:setDownloadDir', async (_, dir: string | null) => {
     return getMediaDownloader().setDownloadDirectory(dir);
+  });
+
+  ipcMain.handle('media:getHistory', async () => {
+    return getMediaDownloader().getDownloadHistory();
+  });
+
+  ipcMain.handle('media:clearHistory', async () => {
+    getMediaDownloader().clearDownloadHistory();
+  });
+
+  ipcMain.handle('media:removeHistoryItem', async (_, id: string) => {
+    return getMediaDownloader().removeDownloadHistoryItem(id);
+  });
+
+  ipcMain.handle('media:retryDownload', async (_, id: string) => {
+    return getMediaDownloader().retryDownload(id);
+  });
+
+  ipcMain.handle('media:openFile', async (_, filePath: string) => {
+    return getMediaDownloader().openDownloadedFile(filePath);
   });
 
   // Window Controls

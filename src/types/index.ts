@@ -138,6 +138,7 @@ export interface TriVideoStorageData {
   bookmarks: BookmarkItem[];
   history: HistoryItem[];
   settings: AppSettings;
+  downloadHistory?: DownloadHistoryRecord[];
 }
 
 export interface BatchSearchResult {
@@ -165,6 +166,7 @@ export interface ElectronAPI {
   getBootstrapState?: () => Promise<AppBootstrapState>;
   // Platform & View Management
   switchPlatform: (platform: PlatformId) => Promise<boolean>;
+  openUrlInPlatform?: (platform: PlatformId, url: string, paneId?: string) => Promise<void>;
   getPlatforms: () => Promise<PlatformConfig[]>;
   getActivePlatform: () => Promise<PlatformId>;
   setContentBounds: (bounds: ContentBounds) => Promise<void>;
@@ -193,7 +195,7 @@ export interface ElectronAPI {
   stopLoading: () => Promise<void>;
   openExternal: (url: string) => Promise<void>;
   getNavigationState: () => Promise<NavigationState>;
-  getPageMetadata?: () => Promise<{
+  getPageMetadata?: (paneId?: string) => Promise<{
     title: string;
     url: string;
     coverUrl?: string;
@@ -248,6 +250,11 @@ export interface ElectronAPI {
   chooseDownloadDirectory: () => Promise<string | null>;
   setDownloadDirectory: (dir: string | null) => Promise<string>;
   openDownloadFolder: (targetPath?: string) => Promise<void>;
+  getDownloadHistory: () => Promise<DownloadHistoryRecord[]>;
+  clearDownloadHistory: () => Promise<void>;
+  removeDownloadHistoryItem: (id: string) => Promise<boolean>;
+  retryDownload: (historyId: string) => Promise<MediaDownloadTask>;
+  openDownloadedFile: (filePath: string) => Promise<boolean>;
   onMediaDownloadProgress: (callback: (task: MediaDownloadTask) => void) => () => void;
 }
 
@@ -309,6 +316,30 @@ export interface MediaDownloadRequest {
   type: MediaDownloadType;
   preferredEngine?: MediaEngineType;
   sniffedInfo?: SniffedMediaInfo;
+}
+
+export interface DownloadHistoryRecord {
+  id: string;
+  title: string;
+  platform: PlatformId;
+  type: MediaDownloadType;
+  engine: MediaEngineType;
+  status: 'completed' | 'error' | 'cancelled';
+  percent: number;
+  statusText: string;
+  error?: string;
+  outputPath?: string;
+  outputDir: string;
+  savedFiles?: string[];
+  sizeBytes?: number;
+  createdAt: number;
+  finishedAt: number;
+  pageUrl?: string;
+  videoUrl?: string;
+  audioUrl?: string;
+  imageUrls?: string[];
+  isImagePost?: boolean;
+  author?: string;
 }
 
 export interface UpdateInfo {

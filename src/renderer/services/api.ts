@@ -1,4 +1,5 @@
 import {
+  DownloadHistoryRecord,
   ElectronAPI,
   AppBootstrapState,
   PlatformId,
@@ -346,9 +347,9 @@ export const triVideoService: ElectronAPI = {
       title: '哔哩哔哩 (゜-゜)つロ 干杯~-bilibili',
     };
   },
-  getPageMetadata: async () => {
+  getPageMetadata: async (paneId?: string) => {
     if (isElectron && window.triVideoAPI.getPageMetadata) {
-      return window.triVideoAPI.getPageMetadata();
+      return window.triVideoAPI.getPageMetadata(paneId);
     }
     return {
       title: '哔哩哔哩 (゜-゜)つロ 干杯~-bilibili',
@@ -601,6 +602,48 @@ export const triVideoService: ElectronAPI = {
       return window.triVideoAPI.onMediaDownloadProgress(callback);
     }
     return () => {};
+  },
+  getDownloadHistory: async (): Promise<DownloadHistoryRecord[]> => {
+    if (isElectron && window.triVideoAPI.getDownloadHistory) {
+      return window.triVideoAPI.getDownloadHistory();
+    }
+    return [];
+  },
+  clearDownloadHistory: async (): Promise<void> => {
+    if (isElectron && window.triVideoAPI.clearDownloadHistory) {
+      return window.triVideoAPI.clearDownloadHistory();
+    }
+  },
+  removeDownloadHistoryItem: async (id: string): Promise<boolean> => {
+    if (isElectron && window.triVideoAPI.removeDownloadHistoryItem) {
+      return window.triVideoAPI.removeDownloadHistoryItem(id);
+    }
+    return false;
+  },
+  retryDownload: async (historyId: string): Promise<MediaDownloadTask> => {
+    if (isElectron && window.triVideoAPI.retryDownload) {
+      return window.triVideoAPI.retryDownload(historyId);
+    }
+    return {
+      taskId: `mock-retry-${Date.now()}`,
+      platform: 'bilibili',
+      title: '重试任务',
+      type: 'video',
+      engine: 'engine-a',
+      status: 'completed',
+      percent: 100,
+      transferredBytes: 0,
+      totalBytes: 0,
+      statusText: '重试完成',
+      outputDir: '',
+      createdAt: Date.now(),
+    };
+  },
+  openDownloadedFile: async (filePath: string): Promise<boolean> => {
+    if (isElectron && window.triVideoAPI.openDownloadedFile) {
+      return window.triVideoAPI.openDownloadedFile(filePath);
+    }
+    return false;
   },
 };
 

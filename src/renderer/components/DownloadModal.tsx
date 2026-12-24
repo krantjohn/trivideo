@@ -14,7 +14,9 @@ import {
   Cpu,
   Monitor,
   Wrench,
+  Star,
 } from 'lucide-react';
+import { DownloadHistoryPanel } from './DownloadHistoryPanel';
 import {
   PlatformId,
   PlatformConfig,
@@ -45,6 +47,7 @@ interface DownloadModalProps {
   onStartDownload: (type: MediaDownloadType, preferredEngine?: MediaEngineType) => void;
   onOpenFolder: (targetPath?: string) => void;
   onCancelTask?: (taskId: string) => void;
+  onBookmarkCurrent?: () => void;
 }
 
 export const DownloadModal: React.FC<DownloadModalProps> = ({
@@ -65,6 +68,7 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
   onStartDownload,
   onOpenFolder,
   onCancelTask,
+  onBookmarkCurrent,
 }) => {
   const [engineChoice, setEngineChoice] = useState<'auto' | MediaEngineType>('auto');
 
@@ -132,6 +136,7 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
         style={{
           width: '540px',
           maxWidth: '92vw',
+          maxHeight: '90vh',
           backgroundColor: 'var(--bg-card)',
           borderRadius: 'var(--radius-xl)',
           border: '1px solid var(--border-normal)',
@@ -293,7 +298,7 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
         )}
 
         {/* 3. Sniffed Media Info Body */}
-        <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: '14px' }}>
+        <div style={{ padding: '16px 18px', display: 'flex', flexDirection: 'column', gap: '14px', overflowY: 'auto', flex: '1 1 auto' }}>
           <div
             style={{
               padding: '12px 14px',
@@ -357,10 +362,34 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
                   共检测到 {sniffedInfo.imageUrls.length} 张原图
                 </span>
               )}
+              {sniffedInfo && onBookmarkCurrent && (
+                <button
+                  type="button"
+                  data-id="btn-bookmark-from-modal"
+                  onClick={onBookmarkCurrent}
+                  title="收藏当前作品（带封面与直达链接）"
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    marginTop: '4px',
+                    alignSelf: 'flex-start',
+                    padding: '3px 10px',
+                    borderRadius: 'var(--radius-full)',
+                    backgroundColor: 'rgba(245, 158, 11, 0.14)',
+                    border: '1px solid rgba(245, 158, 11, 0.4)',
+                    color: '#f59e0b',
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Star size={12} color="#f59e0b" />
+                  <span>收藏此作品</span>
+                </button>
+              )}
             </div>
           </div>
-
-          {/* 4. Three Primary Action Buttons */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px' }}>
             {/* Button 1: Download Watermark-Free Video */}
             <button
@@ -574,6 +603,12 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
               onCancel={onCancelTask ? () => onCancelTask(activeTask.taskId) : undefined}
             />
           )}
+
+          {/* 7. Persistent Download History (retry, open file, open folder) */}
+          <DownloadHistoryPanel
+            onRetryStarted={() => {}}
+            onOpenFolder={onOpenFolder}
+          />
         </div>
 
         {/* Footer */}

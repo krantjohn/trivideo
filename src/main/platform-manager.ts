@@ -1444,71 +1444,215 @@ export class PlatformManager {
   }
 
   // Real metadata extraction for bookmarking
-  public async extractActivePageMeta(): Promise<{
+  public async extractActivePageMeta(paneId?: string): Promise<{
     title: string;
     url: string;
     coverUrl?: string;
     author?: string;
     duration?: string;
+    platform?: PlatformId;
+    isVideoPlaying?: boolean;
   }> {
-    const view = this.platformViews.get(this.activePlatform);
-    if (!view) {
+    let view: WebContentsView | undefined;
+    if (paneId && this.layoutMode !== 'single') {
+      const normalized = paneId === 'left' ? 'pane-1' : paneId === 'right' ? 'pane-2' : paneId;
+      const pane = this.getVisiblePanes().find((p) => p.id === normalized);
+      view = pane ? this.platformViews.getRaw(pane.platform) : undefined;
+    } else {
+      view = this.platformViews.getRaw(this.getEffectivePlatform());
+    }
+    const platform = this.layoutMode === 'single'
+      ? this.activePlatform
+      : (this.getVisiblePanes().find((p) => p.id === paneId)?.platform || this.getEffectivePlatform());
+
+    if (!view || view.webContents.isDestroyed?.()) {
       return {
-        title: PLATFORM_CONFIGS[this.activePlatform].name,
-        url: PLATFORM_CONFIGS[this.activePlatform].homeUrl,
+        title: PLATFORM_CONFIGS[platform]?.name || platform,
+        url: PLATFORM_CONFIGS[platform]?.homeUrl || '',
+        platform,
       };
     }
     const wc = view.webContents;
-    const currentUrl = wc.getURL() || PLATFORM_CONFIGS[this.activePlatform].homeUrl;
-    const currentTitle = wc.getTitle() || PLATFORM_CONFIGS[this.activePlatform].name;
+    const currentUrl = wc.getURL() || PLATFORM_CONFIGS[platform].homeUrl;
+    const currentTitle = wc.getTitle() || PLATFORM_CONFIGS[platform].name;
+
+    // DOM script returns ONLY raw strings (no regex literals inside template string -> zero escaping issues).
+    const script = `
+      (() => {
+        let cover = '';
+        const ogImg = document.querySelector('meta[property="og:image"]');
+        if (ogImg && ogImg.getAttribute('content')) cover = ogImg.getAttribute('content');
+        if (!cover) {
+          const twImg = document.querySelector('meta[name="twitter:image"]');
+          if (twImg) cover = twImg.getAttribute('content') || '';
+        }
+
+        // Prefer the slide currently active in Douyin immersive feed (slideList [data-active="true"] or feed-active-video)
+        const activeSlide = document.querySelector('[data-e2e="slideList"] [data-active="true"]') ||
+                            document.querySelector('[data-e2e="feed-active-video"]') || null;
+        const scopeRoot = activeSlide || document;
+        const vids = Array.from(scopeRoot.querySelectorAll('video')).filter(v => {
+          const r = v.getBoundingClientRect();
+          return r.width > 80 && r.height > 80 && r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth;
+        });
+        const allVids = vids.length > 0 ? vids : Array.from(document.querySelectorAll('video')).filter(v => {
+          const r = v.getBoundingClientRect();
+          return r.width > 100 && r.height > 100;
+        });
+        const activeV = allVids.find(v => !v.paused && v.readyState >= 1) || allVids[0] || null;
+        if (!cover && activeV && activeV.poster) cover = activeV.poster;
+
+        // Collect candidate IDs as plain strings (validated & assembled in Node main process)
+        let domModalId = '';
+        let domNoteId = '';
+        if (location.hostname.includes('douyin')) {
+          // Priority 1: active slide [data-e2e-vid] or [data-e2e="feed-item"] ancestor with data-e2e-vid
+          const vidEl = activeSlide
+            ? (activeSlide.getAttribute('data-e2e-vid') ? activeSlide : activeSlide.querySelector('[data-e2e-vid]'))
+            : null;
+          if (vidEl && vidEl.getAttribute('data-e2e-vid')) domModalId = vidEl.getAttribute('data-e2e-vid');
+
+          // Priority 2: ancestor chain of active video (check data-e2e-vid and links with modal_id / /video/ / aweme_id)
+          let cur = (activeV && activeV.closest && activeV.closest('[data-e2e="feed-item"], [data-e2e-vid], .modal-video-container')) || (activeV ? activeV.parentElement : null);
+          let d = 0;
+          while (cur && d < 10 && !domModalId) {
+            if (cur.getAttribute) {
+              const a = cur.getAttribute('data-e2e-vid');
+              if (a && a.length >= 10 && a.length <= 25) domModalId = a;
+            }
+            if (!domModalId && cur.querySelectorAll) {
+              const links = Array.from(cur.querySelectorAll('a[href]')).slice(0, 15);
+              for (const link of links) {
+                const h = link.getAttribute('href') || '';
+                if (!h || h.indexOf('/user/') !== -1) continue;
+                let found = '';
+                const idxM = h.indexOf('modal_id=');
+                if (idxM >= 0) found = h.slice(idxM + 9).split('&')[0].split('/')[0];
+                if (!found) {
+                  const idxA = h.indexOf('aweme_id=');
+                  if (idxA >= 0) found = h.slice(idxA + 9).split('&')[0].split('/')[0];
+                }
+                if (!found) {
+                  const vi = h.indexOf('/video/');
+                  if (vi >= 0) found = h.slice(vi + 7).split(/[?&#]/)[0];
+                }
+                if (/^\d{10,25}$/.test(found)) { domModalId = found; break; }
+              }
+            }
+            cur = cur.parentElement; d++;
+          }
+
+          // Cover fallback: pick a non-avatar image inside active slide (skip avatars & icons)
+          if (!cover || cover.indexOf('avatar') !== -1 || cover.indexOf('100x100') !== -1) {
+            const imgs = Array.from(scopeRoot.querySelectorAll('img')).map(im => im.getAttribute('src') || '');
+            const good = imgs.find(s => s.indexOf('http') === 0 && s.indexOf('avatar') === -1 && s.indexOf('100x100') === -1 && s.indexOf('.ico') === -1);
+            if (good) cover = good;
+          }
+        }
+        if (location.hostname.includes('xiaohongshu')) {
+          const st = window.__INITIAL_STATE__;
+          const nc = (st && st.note && st.note.currentNoteId && st.note.currentNoteId.value) || (st && st.note && st.note.currentNoteId);
+          if (typeof nc === 'string' && nc.length === 24) domNoteId = nc;
+        }
+
+        let title = (document.querySelector('meta[property="og:title"]')?.getAttribute('content') || '') || document.title;
+        const descEl = document.querySelector('[data-e2e="video-desc"], .video-info-detail .title, #detail-title, h1.video-title, .video-title');
+        if (descEl && descEl.textContent.trim()) {
+          const t = descEl.textContent.trim();
+          if (t.length >= 2 && t.length < 200) title = t;
+        }
+
+        let author = '';
+        const scopedAuthor = activeV && activeV.closest ? activeV.closest('[data-e2e="detail-video"], .modal-video-container')?.querySelector('[data-e2e="video-author-name"]') : null;
+        if (scopedAuthor) author = scopedAuthor.textContent?.trim() || '';
+        const authorMeta = document.querySelector('meta[name="author"]') || document.querySelector('meta[property="article:author"]');
+        if (!author && authorMeta) author = authorMeta.getAttribute('content') || '';
+        if (!author) {
+          const authorEl = document.querySelector('.up-name, .username, .author-name, [data-e2e="user-title"], [data-e2e="video-author-name"], .user-nickname, ytd-channel-name a, #channel-name a, .profile-user-name, .video-info-name, .kw-author');
+          if (authorEl) author = authorEl.textContent?.trim();
+        }
+        if (author) author = author.replace(/^@/, '').trim();
+
+        let duration = '';
+        if (activeV && isFinite(activeV.duration) && activeV.duration > 0) {
+          const s = Math.round(activeV.duration);
+          duration = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+        }
+        if (!duration) {
+          const durEl = document.querySelector('.bpx-player-ctrl-time-duration, .xgplayer-time-duration, .ytp-time-duration, .kw-player-duration');
+          if (durEl) duration = durEl.textContent?.trim();
+        }
+
+        return {
+          title, cover, author, duration, domModalId, domNoteId,
+          pageUrl: location.href,
+          playing: Boolean(activeV && !activeV.paused),
+        };
+      })()
+    `;
 
     try {
-      const script = `
-        (() => {
-          let cover = '';
-          const ogImg = document.querySelector('meta[property="og:image"]');
-          if (ogImg && ogImg.content) cover = ogImg.content;
-          if (!cover) {
-            const twImg = document.querySelector('meta[name="twitter:image"]');
-            if (twImg && twImg.content) cover = twImg.content;
-          }
-          if (!cover) {
-            const poster = document.querySelector('video')?.getAttribute('poster');
-            if (poster) cover = poster;
-          }
+      const result = (await Promise.race([
+        wc.executeJavaScript(script),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+      ])) as {
+        title?: string; cover?: string; author?: string; duration?: string;
+        domModalId?: string; domNoteId?: string; pageUrl?: string; playing?: boolean;
+      } | null;
 
-          let author = '';
-          const authorMeta = document.querySelector('meta[name="author"]') ||
-                             document.querySelector('meta[property="article:author"]') ||
-                             document.querySelector('link[itemprop="name"]');
-          if (authorMeta && (authorMeta.content || authorMeta.getAttribute('content'))) {
-            author = authorMeta.content || authorMeta.getAttribute('content');
-          }
-          if (!author) {
-            const authorEl = document.querySelector('.up-name, .username, .author-name, [data-e2e="user-title"], .user-nickname, ytd-channel-name a, #channel-name a, .profile-user-name, .video-info-name, .kw-author');
-            if (authorEl) author = authorEl.textContent?.trim();
-          }
+      const liveUrl = result?.pageUrl || currentUrl;
+      const canonicalUrl = this.buildCanonicalBookmarkUrl(liveUrl, platform, result?.domModalId, result?.domNoteId);
 
-          let duration = '';
-          const durEl = document.querySelector('.bpx-player-ctrl-time-duration, .xgplayer-time-duration, .ytp-time-duration, .kw-player-duration, .player-duration');
-          if (durEl) duration = durEl.textContent?.trim();
+      const cleanTitle = (result?.title || currentTitle || '')
+        .replace(/\s*[-_|]\s*(哔哩哔哩|bilibili|抖音|小红书|YouTube|快手).*$/i, '')
+        .trim() || currentTitle;
 
-          return { cover, author, duration };
-        })()
-      `;
-      const result = await wc.executeJavaScript(script);
       return {
-        title: currentTitle,
-        url: currentUrl,
+        title: cleanTitle,
+        url: canonicalUrl,
         coverUrl: result?.cover || undefined,
         author: result?.author || undefined,
         duration: result?.duration || undefined,
+        platform,
+        isVideoPlaying: Boolean(result?.playing),
       };
     } catch {
       return {
         title: currentTitle,
-        url: currentUrl,
+        url: this.buildCanonicalBookmarkUrl(currentUrl, platform),
+        platform,
       };
+    }
+  }
+
+  public buildCanonicalBookmarkUrl(rawUrl: string, platform: PlatformId, domModalId?: string, domNoteId?: string): string {
+    try {
+      const u = new URL(rawUrl);
+      const sp = u.searchParams;
+      if (platform === 'douyin') {
+        const candidate = domModalId || sp.get('modal_id') || u.pathname.match(/\/(?:video|note)\/(\d{10,25})/)?.[1] || '';
+        if (/^\d{10,25}$/.test(candidate)) return `https://www.douyin.com/video/${candidate}`;
+      } else if (platform === 'xiaohongshu') {
+        const candidate = sp.get('note_id') || domNoteId || u.pathname.match(/\/(?:explore|search_result)\/([0-9a-fA-F]{24})/)?.[1] || '';
+        if (/^[0-9a-fA-F]{24}$/.test(candidate)) return `https://www.xiaohongshu.com/explore/${candidate}`;
+      } else if (platform === 'bilibili') {
+        const bv = u.pathname.match(/\/video\/(BV[0-9a-zA-Z]+)/i)?.[1] || sp.get('bvid') || '';
+        if (bv) {
+          const p = sp.get('p');
+          return p && /^\d+$/.test(p) && p !== '1'
+            ? `https://www.bilibili.com/video/${bv}?p=${p}`
+            : `https://www.bilibili.com/video/${bv}`;
+        }
+      } else if (platform === 'youtube') {
+        const vid = sp.get('v') || u.pathname.match(/\/shorts\/([0-9a-zA-Z_-]{11})/)?.[1] || '';
+        if (/^[0-9a-zA-Z_-]{11}$/.test(vid)) return `https://www.youtube.com/watch?v=${vid}`;
+      } else if (platform === 'kuaishou') {
+        const pid = sp.get('photoId') || u.pathname.match(/\/(?:short-video|photo)\/([0-9a-zA-Z_-]+)/)?.[1] || '';
+        if (pid) return `https://www.kuaishou.com/short-video/${pid}`;
+      }
+      return rawUrl;
+    } catch {
+      return rawUrl;
     }
   }
 
@@ -1753,6 +1897,44 @@ export class PlatformManager {
   }
 
   // Navigation commands for active platform / focused pane
+  public openUrlInPlatform(platform: PlatformId, url: string, paneId?: string): void {
+    if (!PLATFORM_CONFIGS[platform]) return;
+    this.bootstrappingDeferred = false;
+    if (this.viewMode !== 'platform') this.viewMode = 'platform';
+    if (this.layoutMode === 'single') {
+      this.activePlatform = platform;
+      this.ensureView(platform, false);
+      this.loadedInitialUrl.add(platform);
+      const v = this.platformViews.getRaw(platform);
+      if (v && !v.webContents.isDestroyed()) v.webContents.loadURL(url).catch(() => {});
+      this.updateViewPlacement();
+      this.emitNavState();
+      return;
+    }
+    let targetPane: PaneInfo | undefined;
+    if (paneId) {
+      const norm = paneId === 'left' ? 'pane-1' : paneId === 'right' ? 'pane-2' : paneId;
+      targetPane = this.panes.find((p) => p.id === norm);
+    }
+    if (!targetPane) targetPane = this.getVisiblePanes().find((p) => p.platform === platform);
+    if (!targetPane) targetPane = this.panes.find((p) => p.id === this.focusedPaneId) || this.panes[0];
+    if (targetPane.platform !== platform) {
+      const dup = this.getVisiblePanes().find((p) => p.platform === platform && p.id !== targetPane!.id);
+      if (dup) targetPane = dup;
+      else targetPane.platform = platform;
+    }
+    this.focusedPaneId = targetPane.id;
+    this.ensureView(platform, false);
+    this.loadedInitialUrl.add(platform);
+    this.platformViewVisible = true;
+    this.updateViewPlacement();
+    const v = this.platformViews.getRaw(platform);
+    if (v && !v.webContents.isDestroyed()) v.webContents.loadURL(url).catch(() => {});
+    this.emitNavState();
+    this.emitSplitConfig();
+  }
+
+
   public navigate(url: string): void {
     this.bootstrappingDeferred = false;
     const target = this.getEffectivePlatform();

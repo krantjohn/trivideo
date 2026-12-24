@@ -19,6 +19,17 @@ const DownloadModal = React.lazy(() =>
 const DownloadProgressBar = React.lazy(() =>
   import('./components/DownloadModal').then((m) => ({ default: m.DownloadProgressBar }))
 );
+const FavoritesView = React.lazy(() =>
+  import('./components/FavoritesView').then((m) => ({ default: m.FavoritesView }))
+);
+
+const PLATFORM_CONFIGS_FALLBACK_HOME: Record<string, string> = {
+  bilibili: 'https://www.bilibili.com/',
+  douyin: 'https://www.douyin.com/',
+  xiaohongshu: 'https://www.xiaohongshu.com/explore',
+  youtube: 'https://www.youtube.com/',
+  kuaishou: 'https://www.kuaishou.com/',
+};
 
 const ModalLoadingFallback = (
   <div
@@ -55,6 +66,7 @@ import {
   MediaDownloadTask,
   MediaDownloadType,
   MediaEngineType,
+  BookmarkItem,
 } from '../types';
 import { resolveWallpaperUrl } from './assets/CatAssets';
 
@@ -123,6 +135,16 @@ export const App: React.FC = () => {
   const [isAutoDownloading, setIsAutoDownloading] = useState(false);
   const [autoDownloadProgress, setAutoDownloadProgress] = useState<{ percent: number; transferred: number; total: number } | null>(null);
   const [isBootstrapReady, setIsBootstrapReady] = useState(false);
+  const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
+  const bookmarksRef = useRef<BookmarkItem[]>([]);
+  useEffect(() => {
+    bookmarksRef.current = bookmarks;
+  }, [bookmarks]);
+  useEffect(() => {
+    triVideoService.getBookmarks().then((list) => {
+      if (Array.isArray(list)) setBookmarks(list);
+    }).catch(() => {});
+  }, []);
 
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('single');
   const [splitConfig, setSplitConfig] = useState<SplitConfig>({
@@ -566,6 +588,111 @@ export const App: React.FC = () => {
     setTimeout(updateContentBounds, 50);
   };
 
+  // Bookmark current video/post (deduplicated by URL; toggle off if already bookmarked)
+  const handleToggleBookmarkCurrent = useCallback(async (
+    paneId?: string,
+    override?: { platform?: PlatformId; title?: string; url?: string; coverUrl?: string; author?: string; duration?: string }
+  ) => {
+    try {
+      if (viewMode !== 'platform') {
+        setViewMode('platform');
+        await triVideoService.setViewMode('platform');
+      }
+      const fallbackMeta = { title: navState.title, url: navState.currentUrl } as { title: string; url: string; coverUrl?: string; author?: string; duration?: string; platform?: PlatformId };
+      const fetchedMeta = !override && triVideoService.getPageMetadata ? await triVideoService.getPageMetadata(paneId) : undefined;
+      const meta = override || (fetchedMeta ? { ...fetchedMeta, platform: (fetchedMeta as any).platform as PlatformId | undefined } : fallbackMeta);
+      const targetUrl = meta?.url || navState.currentUrl || '';
+      if (!targetUrl) {
+        showToast('未能获取当前页面地址');
+        return;
+      }
+      const existing = bookmarksRef.current.find((b) => b.url === targetUrl);
+      if (existing) {
+        await triVideoService.removeBookmark(existing.id);
+        setBookmarks((prev) => prev.filter((b) => b.id !== existing.id));
+        showToast('已取消收藏');
+        return;
+      }
+      const plat = meta?.platform || activePlatform;
+      const newItem = await triVideoService.addBookmark({
+        platform: plat as PlatformId,
+        title: meta?.title || navState.title || '未命名作品',
+        url: targetUrl,
+        coverUrl: meta?.coverUrl,
+        author: meta?.author,
+        duration: meta?.duration,
+      });
+      setBookmarks((prev) => [newItem, ...prev.filter((b) => b.url !== newItem.url)]);
+      showToast('已加入收藏夹，可在左侧「收藏夹」随时回看');
+    } catch {
+      showToast('收藏操作失败，请稍后重试');
+    }
+  }, [activePlatform, navState.currentUrl, navState.title, viewMode]);
+
+  // Track whether current page URL is already bookmarked (also check canonical video match by bvid / modal_id / noteId)
+  const isCurrentUrlBookmarked = (() => {
+    if (!navState?.currentUrl || viewMode !== 'platform') return false;
+    const cur = navState.currentUrl;
+    return bookmarks.some((b) => {
+      if (b.url === cur) return true;
+      try {
+        const u1 = new URL(cur), u2 = new URL(b.url);
+        if (u1.origin !== u2.origin) return false;
+        // Match /video/{id}, BV id, ?v=, /explore/{id}
+        const idPat = /\/(video|explore)\/([A-Za-z0-9]+)/;
+        const m1 = u1.pathname.match(idPat);
+        const m2 = u2.pathname.match(idPat);
+        if (m1 && m2 && m1[2] === m2[2]) return true;
+        if (u1.searchParams.get('v') && u1.searchParams.get('v') === u2.searchParams.get('v')) return true;
+        const mod1 = u1.searchParams.get('modal_id');
+        const mod2 = u2.searchParams.get('modal_id');
+        if (mod1 && (mod1 === mod2 || mod1 === u2.pathname.split('/').pop())) return true;
+      } catch {}
+      return false;
+    });
+  })();
+
+  // Ctrl+D keyboard shortcut on shell UI (in-page Ctrl+D inside platform WebContents is separate)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd' && !e.shiftKey && !e.altKey) {
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+        e.preventDefault();
+        if (!isSettingsOpen && !isWizardOpen) handleToggleBookmarkCurrent();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleToggleBookmarkCurrent, isSettingsOpen, isWizardOpen]);
+
+  const handleOpenBookmark = async (item: BookmarkItem) => {
+    const targetUrl = item.url || PLATFORM_CONFIGS_FALLBACK_HOME[item.platform] || '';
+    if (!targetUrl) return;
+    try {
+      if (viewMode !== 'platform') {
+        setViewMode('platform');
+        await triVideoService.setViewMode('platform');
+      }
+      setActivePlatform(item.platform);
+      if (triVideoService.openUrlInPlatform) {
+        await triVideoService.openUrlInPlatform(item.platform, targetUrl);
+      } else {
+        await triVideoService.switchPlatform(item.platform);
+        await triVideoService.navigate(targetUrl);
+      }
+      setTimeout(updateContentBounds, 80);
+      showToast('正在打开收藏的作品...');
+    } catch {
+      showToast('打开收藏链接失败');
+    }
+  };
+
+  const handleDeleteBookmark = async (id: string) => {
+    await triVideoService.removeBookmark(id);
+    setBookmarks((prev) => prev.filter((b) => b.id !== id));
+  };
+
   const handleToggleTheme = () => {
     const themeCycle: ThemeId[] = ['adventure', 'dark', 'light', 'sakura'];
     const currentIndex = themeCycle.indexOf(theme);
@@ -821,6 +948,7 @@ export const App: React.FC = () => {
         onSelectPlatform={handleSelectPlatform}
         viewMode={viewMode}
         onSelectViewMode={handleSelectViewMode}
+        bookmarkCount={bookmarks.length}
         theme={theme}
         onToggleTheme={handleToggleTheme}
         onOpenSettings={() => setIsSettingsOpen(true)}
@@ -852,6 +980,9 @@ export const App: React.FC = () => {
           theme={theme}
           onOpenDownloadModal={handleOpenDownloadModal}
           isDownloading={isTaskRunning}
+          onToggleBookmarkCurrent={() => handleToggleBookmarkCurrent()}
+          isCurrentBookmarked={isCurrentUrlBookmarked}
+          viewIsPlatformMode={viewMode === 'platform'}
         />
 
         {/* Toast Notification */}
@@ -904,6 +1035,17 @@ export const App: React.FC = () => {
               />
             </Suspense>
           )}
+          {viewMode === 'favorites' && (
+            <Suspense fallback={null}>
+              <FavoritesView
+                bookmarks={bookmarks}
+                platforms={platforms}
+                onOpenBookmark={handleOpenBookmark}
+                onDeleteBookmark={handleDeleteBookmark}
+                onAddCurrent={() => handleToggleBookmarkCurrent()}
+              />
+            </Suspense>
+          )}
         </div>
 
         {/* Non-blocking Bottom Download Progress Bar (never covered by WebContentsView!) */}
@@ -941,6 +1083,14 @@ export const App: React.FC = () => {
             onStartDownload={handleStartMediaDownload}
             onOpenFolder={handleOpenDownloadFolder}
             onCancelTask={handleCancelMediaDownload}
+            onBookmarkCurrent={sniffedMedia ? () => handleToggleBookmarkCurrent(selectedDownloadPane, {
+              platform: sniffedMedia.platform,
+              title: sniffedMedia.title,
+              url: sniffedMedia.pageUrl,
+              coverUrl: sniffedMedia.coverUrl,
+              author: sniffedMedia.author,
+              duration: sniffedMedia.duration,
+            }) : undefined}
           />
         </Suspense>
       )}

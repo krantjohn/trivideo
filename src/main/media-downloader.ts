@@ -24,6 +24,7 @@ import {
   BinaryToolStatus,
   MediaDownloadTask,
   MediaDownloadRequest,
+  DownloadHistoryRecord,
 } from '../types';
 
 export interface SniffedStreamRecord {
@@ -535,9 +536,15 @@ export class MediaDownloader {
     getSettings?: () => any;
     updateSettingsDeferred?: (p: any) => any;
     updateSettings?: (p: any) => any;
+    getDownloadHistory?: () => DownloadHistoryRecord[];
+    upsertDownloadHistory?: (r: DownloadHistoryRecord) => void;
+    removeDownloadHistoryItem?: (id: string) => boolean;
+    clearDownloadHistory?: () => void;
+    getDownloadHistoryRecord?: (id: string) => DownloadHistoryRecord | undefined;
   };
   private processManager: ProcessManager = new ProcessManager();
   private activeTaskControllers: Map<string, { controller: AbortController; task: MediaDownloadTask }> = new Map();
+  private historyRecordIdByTask: Map<string, string> = new Map();
   private reservedOutputPaths: Set<string> = new Set();
 
   constructor(
@@ -2697,6 +2704,7 @@ export class MediaDownloader {
     this.activeTaskControllers.set(taskId, { controller, task });
     this.emitProgress(task);
 
+    let outcomeTask: MediaDownloadTask = task;
     try {
       throwIfAborted(controller.signal);
       const cookieHeader = await this.getCookieHeaderForPlatform(platform);
@@ -2707,12 +2715,13 @@ export class MediaDownloader {
       if (cookieHeader) headers.Cookie = cookieHeader;
 
       if (type === 'images') {
-        return await this.executeImagesDownload(task, freshSniffed, safeTitle, headers, controller.signal);
+        outcomeTask = await this.executeImagesDownload(task, freshSniffed, safeTitle, headers, controller.signal);
+      } else if (type === 'audio') {
+        outcomeTask = await this.executeAudioDownload(task, freshSniffed, safeTitle, headers, controller.signal);
+      } else {
+        outcomeTask = await this.executeVideoDownload(task, freshSniffed, safeTitle, headers, controller.signal);
       }
-      if (type === 'audio') {
-        return await this.executeAudioDownload(task, freshSniffed, safeTitle, headers, controller.signal);
-      }
-      return await this.executeVideoDownload(task, freshSniffed, safeTitle, headers, controller.signal);
+      return outcomeTask;
     } catch (err: any) {
       if (isCancelledError(err) || controller.signal.aborted) {
         task.status = 'cancelled';
@@ -2723,9 +2732,114 @@ export class MediaDownloader {
         task.statusText = `下载失败: ${task.error}`;
       }
       this.emitProgress(task);
+      outcomeTask = task;
       return task;
     } finally {
       this.activeTaskControllers.delete(taskId);
+      const histId = this.historyRecordIdByTask.get(taskId);
+      this.historyRecordIdByTask.delete(taskId);
+      this.recordDownloadHistory(outcomeTask, freshSniffed, histId);
+    }
+  }
+
+  private recordDownloadHistory(task: MediaDownloadTask, sniffed: SniffedMediaInfo, overrideId?: string): void {
+    try {
+      if (!this.storageManager?.upsertDownloadHistory) return;
+      if (task.status !== 'completed' && task.status !== 'error' && task.status !== 'cancelled') return;
+      let sizeBytes: number | undefined;
+      try {
+        if (task.savedFiles && task.savedFiles.length > 0) {
+          sizeBytes = task.savedFiles.reduce((sum, p) => sum + (fs.existsSync(p) ? fs.statSync(p).size : 0), 0);
+        } else if (task.outputPath && fs.existsSync(task.outputPath) && fs.statSync(task.outputPath).isFile()) {
+          sizeBytes = fs.statSync(task.outputPath).size;
+        }
+      } catch {}
+      const record: DownloadHistoryRecord = {
+        id: overrideId || task.taskId,
+        title: task.title || sniffed.title,
+        platform: task.platform,
+        type: task.type,
+        engine: task.engine,
+        status: task.status,
+        percent: task.percent,
+        statusText: task.statusText,
+        error: task.error,
+        outputPath: task.outputPath,
+        outputDir: task.outputDir,
+        savedFiles: task.savedFiles,
+        sizeBytes,
+        createdAt: task.createdAt,
+        finishedAt: Date.now(),
+        pageUrl: sniffed.pageUrl,
+        videoUrl: sniffed.videoUrl,
+        audioUrl: sniffed.audioUrl,
+        imageUrls: sniffed.imageUrls,
+        isImagePost: sniffed.isImagePost,
+        author: sniffed.author,
+      };
+      this.storageManager.upsertDownloadHistory(record);
+    } catch {}
+  }
+
+  public getDownloadHistory(): DownloadHistoryRecord[] {
+    try {
+      return this.storageManager?.getDownloadHistory ? this.storageManager.getDownloadHistory() : [];
+    } catch {
+      return [];
+    }
+  }
+
+  public clearDownloadHistory(): void {
+    try { this.storageManager?.clearDownloadHistory?.(); } catch {}
+  }
+
+  public removeDownloadHistoryItem(id: string): boolean {
+    try { return Boolean(this.storageManager?.removeDownloadHistoryItem?.(id)); } catch { return false; }
+  }
+
+  public async retryDownload(historyId: string): Promise<MediaDownloadTask> {
+    const rec = this.storageManager?.getDownloadHistoryRecord?.(historyId);
+    if (!rec) throw new Error('未找到该条下载记录');
+    const sniffed: SniffedMediaInfo = {
+      platform: rec.platform,
+      paneId: 'history',
+      paneLabel: '下载历史重试',
+      pageUrl: rec.pageUrl || PLATFORM_CONFIGS[rec.platform]?.homeUrl || '',
+      title: rec.title,
+      author: rec.author,
+      hasVideo: Boolean(rec.videoUrl),
+      hasAudio: Boolean(rec.audioUrl || rec.videoUrl),
+      hasImages: Boolean(rec.imageUrls && rec.imageUrls.length > 0),
+      isImagePost: Boolean(rec.isImagePost),
+      videoUrl: rec.videoUrl,
+      audioUrl: rec.audioUrl,
+      imageUrls: rec.imageUrls || [],
+      engineRecommended: rec.engine,
+      sniffTimestamp: Date.now(), // retry uses stored stream URLs directly
+    };
+    // Track historyRecordId replacement after task starts; peek controller map via request side-channel
+    const taskPromise = this.startMediaDownload({
+      platform: rec.platform,
+      type: rec.type,
+      preferredEngine: rec.engine,
+      sniffedInfo: sniffed,
+    });
+    // Map the most recently registered taskId (created synchronously before first await in startMediaDownload? No, sniffed is provided so synchronous until cookie fetch)
+    const newestKey = Array.from(this.activeTaskControllers.keys()).pop();
+    if (newestKey) this.historyRecordIdByTask.set(newestKey, historyId);
+    return taskPromise;
+  }
+
+  public async openDownloadedFile(filePath?: string): Promise<boolean> {
+    try {
+      if (!filePath || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        if (filePath) await this.openDownloadFolder(filePath);
+        return false;
+      }
+      const err = await shell.openPath(filePath);
+      return !err;
+    } catch {
+      return false;
     }
   }
 

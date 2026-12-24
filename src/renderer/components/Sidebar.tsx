@@ -14,6 +14,7 @@ import {
   Zap,
   Trees,
   Sunset,
+  Star,
 } from 'lucide-react';
 import { PlatformId, PlatformConfig, ViewMode, PlatformSessionStatus, ThemeId } from '../../types';
 import { CatPawIcon, CatCompanionWidget } from '../assets/CatAssets';
@@ -44,10 +45,12 @@ interface SidebarProps {
   theme: ThemeId;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
+  bookmarkCount?: number;
   sessionStatuses: Record<PlatformId, PlatformSessionStatus>;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
+  viewMode,
   collapsed,
   onToggleCollapse,
   platforms,
@@ -57,6 +60,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   theme,
   onToggleTheme,
   onOpenSettings,
+  bookmarkCount = 0,
 }) => {
   const getPlatformIcon = (id: PlatformId) => {
     switch (id) {
@@ -260,6 +264,47 @@ export const Sidebar: React.FC<SidebarProps> = ({
               );
             })}
           </div>
+        </div>
+
+        {/* Section: Library (Favorites) */}
+        <div>
+          {!collapsed && (
+            <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-muted)', padding: '0 8px 6px', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+              我的内容库
+            </div>
+          )}
+          <button
+            type="button"
+            data-id="btn-nav-favorites"
+            onClick={() => onSelectViewMode?.('favorites')}
+            title={collapsed ? '收藏夹 (查看已收藏的视频与笔记)' : undefined}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '10px',
+              width: '100%',
+              padding: collapsed ? '10px' : '9px 12px',
+              borderRadius: 'var(--radius-md)',
+              backgroundColor: viewMode === 'favorites' ? 'var(--bg-surface)' : 'transparent',
+              color: viewMode === 'favorites' ? 'var(--text-primary)' : 'var(--text-secondary)',
+              fontWeight: viewMode === 'favorites' ? 600 : 500,
+              fontSize: '13px',
+              justifyContent: collapsed ? 'center' : 'flex-start',
+              border: viewMode === 'favorites' ? '1px solid var(--border-normal)' : '1px solid transparent',
+              cursor: 'pointer',
+            }}
+            className="nav-btn"
+          >
+            <span style={{ color: viewMode === 'favorites' ? '#f59e0b' : 'var(--text-secondary)', display: 'flex', alignItems: 'center' }}>
+              <Star size={18} fill={viewMode === 'favorites' ? '#f59e0b' : 'transparent'} />
+            </span>
+            {!collapsed && (
+              <>
+                <span style={{ flex: 1, textAlign: 'left' }}>收藏夹</span>
+                <span style={{ fontSize: '11px', color: 'var(--text-muted)', fontWeight: 500 }}>{bookmarkCount}</span>
+              </>
+            )}
+          </button>
         </div>
 
         {/* Cute Cat Companion Widget - shown in Cat Theme */}
