@@ -1330,6 +1330,20 @@ export class PlatformManager {
     this.updateViewPlacement();
   }
 
+  public pauseAllMediaPlayback(): void {
+    for (const view of this.platformViews.values()) {
+      try {
+        if (view && !view.webContents.isDestroyed()) {
+          view.webContents
+            .executeJavaScript(
+              'try { document.querySelectorAll("video, audio").forEach(el => { if (!el.paused) el.pause(); }); } catch(e){}'
+            )
+            .catch(() => {});
+        }
+      } catch {}
+    }
+  }
+
   public getDrawerReserveWidth(): number {
     return this.drawerReserveWidth;
   }

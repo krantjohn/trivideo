@@ -91,7 +91,7 @@ export const CloseConfirmApp: React.FC = () => {
         你想要退出程序，还是保留在后台继续播放？
       </div>
       <div style={{ fontSize: '11.5px', lineHeight: 1.5, color: 'var(--text-muted)', marginBottom: '14px' }}>
-        选择「保留后台」后窗口会隐藏到右下角系统托盘，视频和音乐继续播放。可随时在「设置 → 通用」中更改。
+        选择「保留后台」后窗口会隐藏到右下角系统托盘，并自动暂停当前视频播放。可随时在「设置 → 通用」中更改。
       </div>
 
       {/* Three themed action buttons */}
@@ -131,7 +131,7 @@ export const CloseConfirmApp: React.FC = () => {
             <PanelBottom size={15} color="var(--accent-primary)" />
             <span>保留后台</span>
           </span>
-          <span style={{ fontSize: '10px', color: 'var(--text-muted)', fontWeight: 500 }}>最小化到系统托盘</span>
+          <span style={{ fontSize: '10px', color: 'var(--text-muted)', fontWeight: 500 }}>自动暂停并最小化到托盘</span>
         </button>
       </div>
 

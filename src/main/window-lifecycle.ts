@@ -86,11 +86,9 @@ export function attachCloseToTrayBehavior(deps: CloseBehaviorDeps): {
   const hideToTray = (): void => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     ensureTray();
-    // Keep video playing in background (mute if user enabled muteOnBackground)
+    // Auto-pause all playing video/audio elements so nothing keeps playing in the background
     try {
-      if (storageManager.getSettings().muteOnBackground) {
-        platformManager?.invalidateVisibleViews();
-      }
+      platformManager?.pauseAllMediaPlayback?.();
     } catch {}
     mainWindow.hide();
   };
