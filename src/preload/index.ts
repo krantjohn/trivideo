@@ -37,6 +37,7 @@ const api: ElectronAPI = {
   openUrlInPlatform: (platform: PlatformId, url: string, paneId?: string) => ipcRenderer.invoke('platform:openInPlatform', platform, url, paneId),
   getPlatforms: () => ipcRenderer.invoke('platform:getConfigs'),
   getActivePlatform: () => ipcRenderer.invoke('platform:getActive'),
+  captureBackdropSnapshot: () => ipcRenderer.invoke('platform:captureBackdrop'),
   setContentBounds: (bounds: ContentBounds) => ipcRenderer.invoke('platform:setBounds', bounds),
   setViewMode: (mode: ViewMode) => ipcRenderer.invoke('platform:setViewMode', mode),
   setPlatformViewVisible: (visible: boolean) => ipcRenderer.invoke('platform:setVisible', visible),

@@ -169,6 +169,7 @@ export interface ElectronAPI {
   openUrlInPlatform?: (platform: PlatformId, url: string, paneId?: string) => Promise<void>;
   getPlatforms: () => Promise<PlatformConfig[]>;
   getActivePlatform: () => Promise<PlatformId>;
+  captureBackdropSnapshot?: () => Promise<string | null>;
   setContentBounds: (bounds: ContentBounds) => Promise<void>;
   setViewMode: (mode: ViewMode) => Promise<void>;
   setPlatformViewVisible: (visible: boolean) => Promise<void>;

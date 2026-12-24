@@ -653,10 +653,10 @@ test('UI Components Verification: TopNav trigger, DownloadModal 3 buttons, image
   const appCode = fs.readFileSync(path.join(__dirname, '../src/renderer/App.tsx'), 'utf-8');
 
   assert.ok(topNavCode.includes('data-id="btn-media-download"'), 'TopNav must include media download trigger button');
-  assert.ok(modalCode.includes('下载无水印视频'), 'DownloadModal must include "下载无水印视频" button');
-  assert.ok(modalCode.includes('仅提取音频'), 'DownloadModal must include "仅提取音频" button');
-  assert.ok(modalCode.includes('保存高清图片'), 'DownloadModal must include "保存高清图片" button');
-  assert.ok(modalCode.includes('图文高亮'), 'DownloadModal must highlight image button when image post is detected');
+  assert.ok(modalCode.includes('下载视频'), 'DownloadModal must include video download button');
+  assert.ok(modalCode.includes('提取音频'), 'DownloadModal must include audio extraction button');
+  assert.ok(modalCode.includes('保存图片'), 'DownloadModal must include image save button');
+  assert.ok(modalCode.includes('isImagePost && realImageCount > 0'), 'DownloadModal must highlight image button ONLY for genuine image posts, not normal video covers');
   assert.ok(modalCode.includes('一键打开所在文件夹'), 'DownloadProgressBar must support "一键打开所在文件夹"');
   assert.ok(appCode.includes('<DownloadModal'), 'App.tsx must mount DownloadModal');
   assert.ok(appCode.includes('<DownloadProgressBar'), 'App.tsx must mount non-blocking DownloadProgressBar');

@@ -230,6 +230,12 @@ export const triVideoService: ElectronAPI = {
     if (isElectron) return window.triVideoAPI.switchPlatform(platform);
     return true;
   },
+  captureBackdropSnapshot: async (): Promise<string | null> => {
+    if (isElectron && window.triVideoAPI.captureBackdropSnapshot) {
+      return window.triVideoAPI.captureBackdropSnapshot();
+    }
+    return null;
+  },
   getPlatforms: async (): Promise<PlatformConfig[]> => {
     if (isElectron) return window.triVideoAPI.getPlatforms();
     return mockPlatforms;

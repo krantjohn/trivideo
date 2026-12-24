@@ -122,6 +122,7 @@ export const App: React.FC = () => {
   const [isSessionsTabOpen, setIsSessionsTabOpen] = useState(false);
   const [isWizardOpen, setIsWizardOpen] = useState(false);
   const [isDownloadModalOpen, setIsDownloadModalOpen] = useState(false);
+  const [modalBackdrop, setModalBackdrop] = useState<string | null>(null);
   const [selectedDownloadPane, setSelectedDownloadPane] = useState<string>('pane-1');
   const [sniffedMedia, setSniffedMedia] = useState<SniffedMediaInfo | null>(null);
   const [isSniffingMedia, setIsSniffingMedia] = useState(false);
@@ -830,6 +831,12 @@ export const App: React.FC = () => {
         : splitConfig.focusedPaneId ||
           (splitConfig.focusedPane === 'right' ? 'pane-2' : 'pane-1');
     setSelectedDownloadPane(resolvedPane);
+    // Capture backdrop snapshot FIRST (~28ms) before running heavy DOM/Fiber sniffing on the page,
+    // so sniffing JS execution never starves capturePage's frame commit.
+    try {
+      const shot = await triVideoService.captureBackdropSnapshot?.();
+      if (shot) setModalBackdrop(shot);
+    } catch {}
     // Sniff while WebContentsView is still mounted so DOM rect checks are accurate,
     // bounded to 1600ms so a sluggish site main-thread cannot stall opening the modal.
     await Promise.race([
@@ -1067,7 +1074,8 @@ export const App: React.FC = () => {
         <Suspense fallback={ModalLoadingFallback}>
           <DownloadModal
             isOpen={isDownloadModalOpen}
-            onClose={() => setIsDownloadModalOpen(false)}
+            onClose={() => { setIsDownloadModalOpen(false); setModalBackdrop(null); }}
+            backdropImage={modalBackdrop}
             layoutMode={layoutMode}
             splitConfig={splitConfig}
             platforms={visiblePlatforms}

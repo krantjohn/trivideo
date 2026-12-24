@@ -1897,6 +1897,25 @@ export class PlatformManager {
   }
 
   // Navigation commands for active platform / focused pane
+  public async captureActiveBackdropSnapshot(): Promise<string | null> {
+    try {
+      const target = this.getEffectivePlatform();
+      const view = this.platformViews.getRaw(target);
+      if (!view || view.webContents.isDestroyed?.()) return null;
+      const img = await Promise.race([
+        view.webContents.capturePage(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
+      ]);
+      if (!img || img.isEmpty()) return null;
+      // Downscale to ~960px wide & JPEG q70 so IPC transfer is tiny (~60KB)
+      const resized = img.getSize().width > 960 ? img.resize({ width: 960 }) : img;
+      const jpeg = resized.toJPEG(70);
+      return `data:image/jpeg;base64,${jpeg.toString('base64')}`;
+    } catch {
+      return null;
+    }
+  }
+
   public openUrlInPlatform(platform: PlatformId, url: string, paneId?: string): void {
     if (!PLATFORM_CONFIGS[platform]) return;
     this.bootstrappingDeferred = false;

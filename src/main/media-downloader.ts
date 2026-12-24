@@ -1225,9 +1225,16 @@ export class MediaDownloader {
     const videoUrl = rawVideoUrl ? normalizeWatermarkFreeVideoUrl(rawVideoUrl, platform) : undefined;
     const audioUrl = domInfo.audioUrl || (domInfo.isImagePost ? undefined : latestPassiveAudio) || undefined;
 
-    // Use current post's DOM gallery images when present; only fall back to passive network images when DOM list is empty
+    // Only trust passive network images when we are NOT viewing a normal video post
+    // (background/preloaded feed cover images otherwise pollute imageUrls and falsely trigger "image post" highlight).
+    const isExplicitImagePost = Boolean(domInfo.isImagePost);
+    const usePassiveImagesOnly = !videoUrl || isExplicitImagePost;
     const rawCandidateImages =
-      domInfo.imageUrls && domInfo.imageUrls.length > 0 ? domInfo.imageUrls : passiveImages;
+      domInfo.imageUrls && domInfo.imageUrls.length > 0
+        ? domInfo.imageUrls
+        : usePassiveImagesOnly
+        ? passiveImages
+        : [];
     const combinedImages: string[] = [];
     const seenImages = new Set<string>();
     for (const rawImg of rawCandidateImages) {
@@ -1240,7 +1247,7 @@ export class MediaDownloader {
     }
 
     const isImagePost = Boolean(
-      domInfo.isImagePost ||
+      isExplicitImagePost ||
       (combinedImages.length > 0 && !videoUrl && ['xiaohongshu', 'douyin', 'kuaishou', 'bilibili'].includes(platform))
     );
 
@@ -2298,17 +2305,22 @@ export class MediaDownloader {
               }
             }
 
-            // Douyin 图文作品检测 (scoped to activeRoot)
-            const dyImgs = Array.from((activeRoot || document).querySelectorAll(
-              '[data-e2e="aweme-images"] img, .focusPanel img, .swiper-slide:not(.swiper-slide-duplicate) img[src*="douyinpic.com"]'
-            ))
-              .map(img => img.getAttribute('src') || '')
-              .filter(u => u && !u.includes('avatar') && !u.includes('100x100'));
-            if (dyImgs.length > 0 && result.imageUrls.length === 0) {
-              result.imageUrls.push(...dyImgs);
-            }
-            if (result.imageUrls.length > 0 && (location.pathname.includes('/note/') || !result.videoUrl)) {
-              result.isImagePost = true;
+            // Douyin image-note detection ONLY for real image posts (/note/ route or dedicated image-note gallery),
+            // never scrape video covers from .focusPanel into imageUrls.
+            const galleryEl = (activeRoot && activeRoot !== document)
+              ? activeRoot.querySelector('[data-e2e="aweme-images"], [data-e2e="note-images"], .note-image-container')
+              : document.querySelector('[data-e2e="aweme-images"]');
+            if (galleryEl || location.pathname.includes('/note/')) {
+              const scopeForImgs = galleryEl || activeRoot || document;
+              const dyImgs = Array.from(scopeForImgs.querySelectorAll('img[src*="douyinpic.com"], img[src*="byteimg"]'))
+                .map(img => img.getAttribute('src') || '')
+                .filter(u => u && !u.includes('avatar') && !u.includes('100x100') && !u.includes('tplv-dy-360p'));
+              if (dyImgs.length > 0 && result.imageUrls.length === 0) {
+                result.imageUrls.push(...dyImgs);
+              }
+              if (dyImgs.length > 0 && !result.videoUrl) {
+                result.isImagePost = true;
+              }
             }
             if (result.activeMediaId && /^\\d{10,25}$/.test(result.activeMediaId)) {
               result.canonicalUrl = result.isImagePost

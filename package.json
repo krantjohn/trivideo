@@ -1,6 +1,6 @@
 {
   "name": "trivideo",
-  "version": "1.5.0-private.16",
+  "version": "1.5.0-private.22",
   "description": "同画 (TongHua) - 多平台视频聚合与同屏创作桌面客户端",
   "main": "dist/main/main.js",
   "author": "TriVideo Team",
