@@ -1309,6 +1309,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
 
+                  {/* 6b. Close button behavior: exit / tray / ask */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '12px',
+                      padding: '12px 14px',
+                      borderRadius: 'var(--radius-md)',
+                      backgroundColor: 'var(--bg-surface)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                        点击关闭按钮时
+                      </div>
+                      <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                        选择退出软件，或最小化到系统托盘后台继续播放（快捷键 Ctrl+Q 可随时直接退出）
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                      {([
+                        { val: 'ask', label: '每次询问' },
+                        { val: 'exit', label: '退出程序' },
+                        { val: 'tray', label: '保留后台' },
+                      ] as const).map((opt) => {
+                        const cur = settings.closeAction || 'ask';
+                        const active = cur === opt.val;
+                        return (
+                          <button
+                            key={opt.val}
+                            type="button"
+                            data-id={`btn-close-action-${opt.val}`}
+                            onClick={() => onUpdateSettings({ closeAction: opt.val })}
+                            style={{
+                              padding: '5px 10px',
+                              borderRadius: 'var(--radius-full)',
+                              backgroundColor: active ? 'var(--accent-primary)' : 'var(--bg-surface-active)',
+                              color: active ? '#fff' : 'var(--text-muted)',
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                              border: 'none',
+                            }}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   {/* 7. Hardware acceleration (restart to apply) */}
                   <div
                     style={{

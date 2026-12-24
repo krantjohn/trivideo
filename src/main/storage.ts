@@ -28,6 +28,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   customBgImage: '',
   customBgBlur: 16,
   customBgOpacity: 0.65,
+  closeAction: 'ask',
 };
 
 export class StorageManager {
@@ -414,6 +415,9 @@ export class StorageManager {
     }
     if (partial.customBgOpacity !== undefined) {
       nextSettings.customBgOpacity = Math.max(0, Math.min(1, Number(partial.customBgOpacity) || 0));
+    }
+    if (partial.closeAction !== undefined) {
+      nextSettings.closeAction = ['ask', 'exit', 'tray'].includes(partial.closeAction) ? partial.closeAction : 'ask';
     }
     if (partial.downloadDir !== undefined) {
       nextSettings.downloadDir = typeof partial.downloadDir === 'string' ? partial.downloadDir.trim() : '';

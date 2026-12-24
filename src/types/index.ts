@@ -112,6 +112,7 @@ export interface AppSettings {
   customBgBlur?: number;
   customBgOpacity?: number;
   downloadDir?: string;
+  closeAction?: 'ask' | 'exit' | 'tray';
 }
 
 export interface NavigationState {

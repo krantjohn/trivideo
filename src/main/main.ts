@@ -37,8 +37,9 @@ if (!gotTheLock) {
   const { setupSecurityPolicies } = require('./security') as typeof import('./security');
 
   app.on('second-instance', () => {
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
       mainWindow.focus();
     }
   });
@@ -88,6 +89,7 @@ if (!gotTheLock) {
       require('./window') as typeof import('./window');
     const { PlatformManager: PlatformCls } = require('./platform-manager') as typeof import('./platform-manager');
     const { registerIpcHandlers } = require('./ipc-handlers') as typeof import('./ipc-handlers');
+    const { attachCloseToTrayBehavior } = require('./window-lifecycle') as typeof import('./window-lifecycle');
 
     if (!storageManager) storageManager = new StorageCls();
     if (!sessionManager) sessionManager = new SessionCls();
@@ -108,6 +110,16 @@ if (!gotTheLock) {
     attachWindowBoundsPersistence(mainWindow, storageManager, {
       isHtmlFullscreen: () => Boolean(platformManager?.getIsFullscreen()),
       getWasMaximizedBeforeFullscreen: () => Boolean(platformManager?.getWasMaximizedBeforeFullscreen()),
+    });
+
+    attachCloseToTrayBehavior({
+      mainWindow,
+      storageManager,
+      platformManager,
+      onQuitRequested: () => {
+        // Trigger real quit through app.quit() so clearCacheOnExit / flushSync logic runs cleanly
+        app.quit();
+      },
     });
 
     const { ensureMediaDownloader } = registerIpcHandlers(
@@ -136,6 +148,20 @@ if (!gotTheLock) {
 
   app.whenReady().then(() => {
     createAppSession();
+
+    // Explicit app menu role for reliable Quit (Ctrl+Q / File->Quit) bypassing close-to-tray prompt
+    const { Menu } = require('electron') as typeof import('electron');
+    const appMenu = Menu.buildFromTemplate([
+      {
+        label: '同画',
+        submenu: [
+          { label: '显示窗口', click: () => { if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus(); } } },
+          { type: 'separator' },
+          { label: '退出同画', accelerator: 'Ctrl+Q', role: 'quit' },
+        ],
+      },
+    ]);
+    Menu.setApplicationMenu(appMenu);
 
     app.on('child-process-gone', (_event, details) => {
       if (details.type === 'GPU') {
