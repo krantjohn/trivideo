@@ -117,6 +117,7 @@ const api: ElectronAPI = {
 
   // Settings & Theme
   getSettings: () => ipcRenderer.invoke('storage:getSettings'),
+  respondCloseDialog: (action: 'exit' | 'tray' | 'cancel', remember: boolean) => ipcRenderer.send('closeDialog:respond', action, remember),
   updateSettings: (settings: Partial<AppSettings>) => ipcRenderer.invoke('storage:updateSettings', settings),
   onThemeChange: (callback: (theme: ThemeId) => void) => {
     const handler = (_: any, theme: ThemeId) => callback(theme);

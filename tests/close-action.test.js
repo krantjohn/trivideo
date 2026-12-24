@@ -4,14 +4,36 @@ const path = require('path');
 const EventEmitter = require('node:events');
 
 // Mock electron for window-lifecycle tests
-const state = { trayCreated: false, trayDestroyed: false, menuItems: null, dialogResponses: [], dialogCalls: [], appQuitCalls: 0 };
+const state = { trayCreated: false, trayDestroyed: false, menuItems: null, dialogResponses: [], dialogCalls: [], appQuitCalls: 0, nextDialogScenarios: [] };
+const mockIpcMain = new EventEmitter();
 const mockElectron = {
   app: {
     on: () => {},
     quit: () => { state.appQuitCalls++; },
     getPath: () => path.join(require('os').tmpdir(), 'th-test-userdata'),
   },
-  BrowserWindow: class {},
+  ipcMain: mockIpcMain,
+  BrowserWindow: class MockDlgWindow extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.opts = opts;
+      this.destroyed = false;
+      this.webContents = { setWindowOpenHandler() {} };
+      setTimeout(() => this.emit('ready-to-show'), 5);
+    }
+    show() {}
+    focus() {}
+    isDestroyed() { return this.destroyed; }
+    close() { if (this.destroyed) return; this.destroyed = true; this.emit('closed'); }
+    loadFile() {
+      setTimeout(() => {
+        if (this.destroyed) return;
+        const scenario = state.nextDialogScenarios.shift() || { action: 'cancel', remember: false };
+        mockIpcMain.emit('closeDialog:respond', { sender: this.webContents }, scenario.action, scenario.remember);
+      }, 15);
+      return Promise.resolve();
+    }
+  },
   Tray: class {
     constructor(img) { state.trayCreated = true; this.destroyed = false; }
     setToolTip() {}
@@ -51,6 +73,7 @@ class FakeMainWindow extends EventEmitter {
     this.destroyed = false;
   }
   isDestroyed() { return this.destroyed; }
+  getContentBounds() { return { x: 0, y: 0, width: 1200, height: 800 }; }
   isMinimized() { return false; }
   restore() {}
   show() { this.shown = true; this.hidden = false; }
@@ -106,40 +129,35 @@ test('Close to tray mode: close event hides window to tray without quitting, tra
   ctrl.dispose();
 });
 
-test('First close with closeAction=ask: prompts user; remembers choice if checkbox checked', async () => {
-  // Case A: user picks "保留后台" (response 1) and checks "记住我的选择" (checkboxChecked: true)
-  state.dialogResponses.push({ response: 1, checkboxChecked: true });
+test('First close with closeAction=ask: shows themed dialog; remembers choice if checked', async () => {
+  state.nextDialogScenarios.push({ action: 'tray', remember: true });
   const win1 = new FakeMainWindow();
   const st1 = fakeStorage({ closeAction: 'ask' });
   attachCloseToTrayBehavior({ mainWindow: win1, storageManager: st1, onQuitRequested: () => {} });
   assert.equal(win1.fireClose(), true);
-  await flush();
-  assert.equal(state.dialogCalls.length, 1);
-  assert.deepEqual(state.dialogCalls[0].buttons, ['退出程序', '保留后台', '取消']);
-  assert.equal(st1.getSettings().closeAction, 'tray', 'Choice persisted to settings when checkbox checked');
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(st1.getSettings().closeAction, 'tray');
   assert.equal(win1.hidden, true);
 
-  // Case B: user picks "退出程序" (response 0) WITHOUT checkbox -> closeAction stays 'ask'
-  state.dialogResponses.push({ response: 0, checkboxChecked: false });
+  state.nextDialogScenarios.push({ action: 'exit', remember: false });
   const win2 = new FakeMainWindow();
   const st2 = fakeStorage({ closeAction: 'ask' });
   let q2 = 0;
   attachCloseToTrayBehavior({ mainWindow: win2, storageManager: st2, onQuitRequested: () => { q2++; } });
   win2.fireClose();
-  await flush();
-  assert.equal(q2, 1, 'Quit triggered when user chooses exit');
-  assert.equal(st2.getSettings().closeAction, 'ask', 'Not persisted when checkbox unchecked');
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(q2, 1);
+  assert.equal(st2.getSettings().closeAction, 'ask');
 
-  // Case C: user picks "取消" (response 2) -> neither quit nor hide
-  state.dialogResponses.push({ response: 2, checkboxChecked: false });
+  state.nextDialogScenarios.push({ action: 'cancel', remember: false });
   const win3 = new FakeMainWindow();
   const st3 = fakeStorage({ closeAction: 'ask' });
   let q3 = 0;
   attachCloseToTrayBehavior({ mainWindow: win3, storageManager: st3, onQuitRequested: () => { q3++; } });
   win3.fireClose();
-  await flush();
+  await new Promise(r => setTimeout(r, 80));
   assert.equal(q3, 0);
-  assert.equal(win3.hidden, false, 'Cancel leaves window visible');
+  assert.equal(win3.hidden, false);
 });
 
 test('Close directly when closeAction=exit: closes without prompting', () => {

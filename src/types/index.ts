@@ -223,6 +223,7 @@ export interface ElectronAPI {
 
   // Settings & Theme
   getSettings: () => Promise<AppSettings>;
+  respondCloseDialog?: (action: 'exit' | 'tray' | 'cancel', remember: boolean) => void;
   updateSettings: (settings: Partial<AppSettings>) => Promise<AppSettings>;
   onThemeChange: (callback: (theme: ThemeId) => void) => () => void;
 

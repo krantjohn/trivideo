@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Tray, Menu, dialog, nativeImage } from 'electron';
+import { app, BrowserWindow, Tray, Menu, dialog, nativeImage, ipcMain } from 'electron';
 import * as path from 'path';
 import type { StorageManager } from './storage';
 import type { PlatformManager } from './platform-manager';
@@ -109,31 +109,105 @@ export function attachCloseToTrayBehavior(deps: CloseBehaviorDeps): {
   const showFirstTimePrompt = async (): Promise<void> => {
     if (promptOpen || mainWindow.isDestroyed()) return;
     promptOpen = true;
+
     try {
-      const res = await dialog.showMessageBox(mainWindow, {
-        type: 'question',
-        title: '关闭窗口',
-        message: '你想要退出程序，还是保留在后台继续播放？',
-        detail: '选择「保留后台」后，窗口会隐藏到右下角系统托盘，视频和音乐可以继续播放。你可以随时在「设置 → 通用」中修改此行为。',
-        buttons: ['退出程序', '保留后台', '取消'],
-        defaultId: 0,
-        cancelId: 2,
-        checkboxLabel: '记住我的选择，下次直接执行',
-        checkboxChecked: false,
+      // Themed custom modal window (opaque rounded card, uses app CSS theme variables — never jarring white OS box)
+      const theme = storageManager.getSettings().theme || 'dark';
+      const wb = mainWindow.getContentBounds();
+      const cardW = 400;
+      const cardH = 318;
+      const centerX = Math.round(wb.x + (wb.width - cardW) / 2);
+      const centerY = Math.round(wb.y + (wb.height - cardH) / 2);
+
+      const res = await new Promise<{ action: 'exit' | 'tray' | 'cancel'; remember: boolean }>((resolve) => {
+        let settled = false;
+        const dlg = new BrowserWindow({
+          parent: mainWindow,
+          modal: true,
+          frame: false,
+          transparent: false,
+          backgroundColor: '#1e1f24',
+          resizable: false,
+          movable: true,
+          minimizable: false,
+          maximizable: false,
+          closable: true,
+          skipTaskbar: true,
+          alwaysOnTop: false,
+          show: false,
+          width: cardW,
+          height: cardH,
+          x: centerX,
+          y: centerY,
+          icon: path.join(__dirname, '../../resources/icon.ico'),
+          webPreferences: {
+            preload: path.join(__dirname, '../preload/index.js'),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        });
+
+        const finish = (action: 'exit' | 'tray' | 'cancel', remember: boolean) => {
+          if (settled) return;
+          settled = true;
+          resolve({ action, remember });
+        };
+
+        const handler = (e: Electron.IpcMainInvokeEvent, action: 'exit' | 'tray' | 'cancel', remember: boolean) => {
+          // Only accept responses originating from THIS dialog window
+          if (!dlg.isDestroyed() && e.sender !== dlg.webContents) return;
+          cleanupIpc();
+          finish(action, remember);
+          if (!dlg.isDestroyed()) {
+            dlg.removeAllListeners('close');
+            dlg.close();
+          }
+        };
+
+        ipcMain.on('closeDialog:respond', handler);
+        const cleanupIpc = () => ipcMain.removeListener('closeDialog:respond', handler);
+        dlg.on('closed', cleanupIpc);
+        dlg.on('closed', () => {
+          finish('cancel', false);
+        });
+        dlg.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+        dlg.once('ready-to-show', () => {
+          if (!dlg.isDestroyed()) {
+            dlg.show();
+            dlg.focus();
+          }
+        });
+        dlg.loadFile(path.join(__dirname, '../renderer/index.html'), {
+          query: { dialog: 'close-confirm', theme },
+        }).catch(() => {
+          finish('cancel', false);
+          if (!dlg.isDestroyed()) dlg.close();
+        });
       });
 
-      if (res.response === 2) {
-        return; // cancel — do nothing
+      if (res.action === 'cancel') return;
+      if (res.remember) {
+        storageManager.updateSettings({ closeAction: res.action });
       }
-      const action: CloseAction = res.response === 1 ? 'tray' : 'exit';
-      if (res.checkboxChecked) {
-        storageManager.updateSettings({ closeAction: action });
-      }
-      if (action === 'tray') hideToTray();
+      if (res.action === 'tray') hideToTray();
       else performQuit();
-    } catch (e) {
-      // Fallback safe behavior if dialog failed: just hide to tray
-      hideToTray();
+    } catch {
+      // Fallback to native dialog only if custom window fails unexpectedly
+      try {
+        const r = await dialog.showMessageBox(mainWindow, {
+          type: 'question',
+          title: '关闭窗口',
+          message: '你想要退出程序，还是保留在后台继续播放？',
+          buttons: ['退出程序', '保留后台', '取消'],
+          defaultId: 0,
+          cancelId: 2,
+        });
+        if (r.response === 1) hideToTray();
+        else if (r.response === 0) performQuit();
+      } catch {
+        hideToTray();
+      }
     } finally {
       promptOpen = false;
     }
