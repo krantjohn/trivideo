@@ -79,6 +79,10 @@ export function registerIpcHandlers(
     return platformManager.releaseBackgroundViews();
   });
 
+  ipcMain.handle('app:getMemoryUsage', async () => {
+    return platformManager.getMemoryUsageInfo();
+  });
+
   // Split-Screen Layout Management
   ipcMain.handle('layout:setMode', async (_, mode: LayoutMode) => {
     return platformManager.setLayoutMode(mode);

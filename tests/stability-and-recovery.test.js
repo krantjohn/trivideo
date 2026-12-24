@@ -337,3 +337,83 @@ test('Drawer Mode: setDrawerReserveWidth narrows active view bounds without deta
   assert.equal(dyView.bounds.width, 1200, 'Closing drawer restores exact original width');
   pm.destroy();
 });
+
+test('Memory Saver: smart pruning keeps 1 warm platform for 3min, evicts others after 60s', () => {
+  const storage = new StorageManager(getTempStoragePath());
+  storage.updateSettings({
+    platformSetupCompleted: true,
+    lastPlatform: 'bilibili',
+    enabledPlatformIds: ['bilibili', 'douyin', 'kuaishou'],
+  });
+  const win = new MockBrowserWindow();
+  const pm = new PlatformManager(win, new SessionManager(), storage, { deferInitialLoad: true });
+  pm.loadInitialViews();
+
+  // Visit douyin then kuaishou -> bilibili hidden first, douyin hidden second (most recent)
+  pm.switchPlatform('douyin');
+  pm.switchPlatform('kuaishou');
+  const now = Date.now();
+  pm['viewLastHiddenAt'].set('bilibili', now - 70_000); // hidden 70s ago (older)
+  pm['viewLastHiddenAt'].set('douyin', now - 70_000);    // hidden 70s ago too, but more recently than bilibili? No: same -> sort keeps insertion? Let's set explicit order
+
+  pm['viewLastHiddenAt'].set('bilibili', now - 120_000); // 2 min ago
+  pm['viewLastHiddenAt'].set('douyin', now - 70_000);     // 70s ago -> more recent than bilibili
+
+  // Smart policy: maxIdleMs=180s, maxWarmHidden=1, overflowGraceMs=60s
+  // Sorted by hiddenAt desc: [douyin (70s), bilibili (120s)] -> douyin is warm #1 (threshold 180s, stays), bilibili is #2 (threshold 60s, released)
+  const released = pm.pruneIdleBackgroundViews(3 * 60_000, 1, 60_000);
+  assert.equal(released, 1);
+  assert.equal(pm.platformViews.getRaw('bilibili'), undefined);
+  assert.ok(pm.platformViews.getRaw('douyin'), 'Most recent hidden platform (Douyin) stays warm');
+  assert.ok(pm.platformViews.getRaw('kuaishou'), 'Active platform stays');
+
+  pm.destroy();
+});
+
+test('Memory Saver: suspendForTray releases hidden views even when platformViewVisible is false, and minimize hook works', () => {
+  const storage = new StorageManager(getTempStoragePath());
+  storage.updateSettings({
+    platformSetupCompleted: true,
+    lastPlatform: 'douyin',
+    enabledPlatformIds: ['bilibili', 'douyin', 'kuaishou'],
+  });
+  const win = new MockBrowserWindow();
+  const pm = new PlatformManager(win, new SessionManager(), storage, { deferInitialLoad: true });
+  pm.loadInitialViews();
+  pm.switchPlatform('bilibili');
+  assert.ok(pm.platformViews.getRaw('bilibili'));
+  assert.ok(pm.platformViews.getRaw('douyin'));
+
+  // Normal active platform visible: suspendForTray releases hidden non-active views
+  const res = pm.suspendForTray();
+  assert.equal(res.releasedCount, 1);
+  assert.equal(pm.platformViews.getRaw('douyin'), undefined, 'Hidden Douyin released on tray suspend');
+  assert.ok(pm.platformViews.getRaw('bilibili'), 'Active Bilibili kept');
+
+  // Simulate modal having set platformViewVisible(false) with two views alive
+  pm.switchPlatform('douyin');
+  pm.setPlatformViewVisible(false);
+  const res2 = pm.suspendForTray();
+  assert.equal(res2.releasedCount, 1, 'Still releases non-active platforms when platformViewVisible=false');
+  assert.equal(pm.platformViews.getRaw('bilibili'), undefined);
+
+  // Test minimize event with memorySaver on
+  pm.setPlatformViewVisible(true);
+  pm.switchPlatform('kuaishou');
+  assert.ok(pm.platformViews.getRaw('douyin'));
+  win.emit('minimize');
+  assert.equal(pm.platformViews.getRaw('douyin'), undefined, 'Background view released on window minimize');
+
+  // memorySaver=false disables minimize release
+  storage.updateSettings({ memorySaver: false });
+  pm.switchPlatform('bilibili');
+  assert.ok(pm.platformViews.getRaw('kuaishou'));
+  win.emit('minimize');
+  assert.ok(pm.platformViews.getRaw('kuaishou'), 'memorySaver=false keeps background views');
+
+  // getMemoryUsageInfo is safe even when app.getAppMetrics missing
+  const info = pm.getMemoryUsageInfo();
+  assert.equal(info.totalMB, 0);
+  assert.deepEqual(info.details, []);
+  pm.destroy();
+});

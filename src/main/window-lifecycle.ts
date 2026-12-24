@@ -86,9 +86,13 @@ export function attachCloseToTrayBehavior(deps: CloseBehaviorDeps): {
   const hideToTray = (): void => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     ensureTray();
-    // Auto-pause all playing video/audio elements so nothing keeps playing in the background
+    // Auto-pause playback and free idle background renderers before hiding to tray
     try {
-      platformManager?.pauseAllMediaPlayback?.();
+      if (platformManager && typeof (platformManager as any).suspendForTray === 'function') {
+        (platformManager as any).suspendForTray();
+      } else {
+        platformManager?.pauseAllMediaPlayback?.();
+      }
     } catch {}
     mainWindow.hide();
   };

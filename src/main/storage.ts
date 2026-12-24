@@ -19,6 +19,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   sidebarCollapsed: false,
   hardwareAcceleration: true,
   clearCacheOnExit: false,
+  memorySaver: true,
   userAgentType: 'chrome',
   muteOnBackground: false,
   rememberWindowSize: true,

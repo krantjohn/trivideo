@@ -279,6 +279,12 @@ export const triVideoService: ElectronAPI = {
     }
     return { releasedCount: 0 };
   },
+  getMemoryUsage: async () => {
+    if (isElectron && window.triVideoAPI.getMemoryUsage) {
+      return window.triVideoAPI.getMemoryUsage();
+    }
+    return null;
+  },
 
   // Split-Screen Layout Management
   setLayoutMode: async (mode: LayoutMode): Promise<boolean> => {

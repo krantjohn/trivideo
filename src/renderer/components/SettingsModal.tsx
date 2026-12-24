@@ -24,7 +24,7 @@ import {
   RotateCcw,
   Sliders,
 } from 'lucide-react';
-import { AppSettings, PlatformId, PlatformSessionStatus, UpdateInfo, ThemeId } from '../../types';
+import { AppSettings, PlatformId, PlatformSessionStatus, UpdateInfo, ThemeId, MemoryUsageInfo } from '../../types';
 import { triVideoService } from '../services/api';
 import { CAT_WALLPAPERS } from '../assets/CatAssets';
 import { WaxSealIcon } from '../assets/AdventureAssets';
@@ -58,6 +58,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [updateErrorMsg, setUpdateErrorMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [customUrlInput, setCustomUrlInput] = useState('');
+  const [memoryUsage, setMemoryUsage] = useState<MemoryUsageInfo | null>(null);
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    const refresh = async () => {
+      try {
+        const info = triVideoService.getMemoryUsage ? await triVideoService.getMemoryUsage() : null;
+        if (!cancelled && info) setMemoryUsage(info);
+      } catch {}
+    };
+    refresh();
+    const timer = setInterval(refresh, 4000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -1395,6 +1409,55 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     >
                       {settings.hardwareAcceleration !== false ? '已开启' : '已关闭'}
                     </button>
+                  </div>
+
+                  {/* 7.5 Memory usage & smart background memory saver */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '10px',
+                      padding: '12px 14px',
+                      borderRadius: 'var(--radius-md)',
+                      backgroundColor: 'var(--bg-surface)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <div>
+                        <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                          智能后台内存回收
+                        </div>
+                        <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                          只保留最近 1 个切走的平台 3 分钟热备，其余后台平台空闲 1 分钟自动释放（切回时恢复原页面）
+                        </div>
+                      </div>
+                      <button
+                        data-testid="toggle-memory-saver"
+                        onClick={() => onUpdateSettings({ memorySaver: settings.memorySaver === false })}
+                        style={{
+                          padding: '5px 14px',
+                          borderRadius: 'var(--radius-full)',
+                          backgroundColor: settings.memorySaver !== false ? 'var(--accent-primary)' : 'var(--bg-surface-active)',
+                          color: settings.memorySaver !== false ? '#fff' : 'var(--text-muted)',
+                          fontSize: '12px',
+                          fontWeight: 600,
+                          flexShrink: 0,
+                          marginLeft: '10px',
+                        }}
+                      >
+                        {settings.memorySaver !== false ? '已开启' : '已关闭'}
+                      </button>
+                    </div>
+                    {memoryUsage && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', fontSize: '11px', color: 'var(--text-secondary)' }}>
+                        <span style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
+                          当前总内存约 {memoryUsage.totalMB} MB（{memoryUsage.processCount} 个进程）
+                        </span>
+                        <span>·</span>
+                        <span>{memoryUsage.details.map((d) => `${d.label} ${d.mb} MB`).join(' · ')}</span>
+                      </div>
+                    )}
                   </div>
 
                   {/* 8. Download directory */}

@@ -175,11 +175,15 @@ export class PlatformManager {
   private startIdleCleanupTimer(): void {
     if (this.idleCleanupTimer) return;
     this.idleCleanupTimer = setInterval(() => {
-      // Conservative background hibernation: keep up to 4 hidden platforms warm and do not evict
-      // anything hidden for less than 30 minutes. Evicting Douyin after 15s caused full cold-reload
-      // gray/black screens on every switch back.
-      this.pruneIdleBackgroundViews(30 * 60_000, 4, 30 * 60_000);
-    }, 60_000);
+      const memorySaver = this.storageManager.getSettings().memorySaver !== false;
+      if (!memorySaver) {
+        this.pruneIdleBackgroundViews(30 * 60_000, 4, 30 * 60_000);
+        return;
+      }
+      // Smart memory saver: keep only the most recently used hidden platform warm for 3 minutes
+      // (fast switch-back to Douyin); release other hidden platforms after 60s idle.
+      this.pruneIdleBackgroundViews(3 * 60_000, 1, 60_000);
+    }, 15_000);
     if (typeof this.idleCleanupTimer.unref === 'function') {
       this.idleCleanupTimer.unref();
     }
@@ -369,6 +373,12 @@ export class PlatformManager {
           this.invalidateVisibleViews();
           setImmediate(() => this.updateViewPlacement());
         }
+      }
+    });
+
+    this.mainWindow.on('minimize', () => {
+      if (this.storageManager.getSettings().memorySaver !== false) {
+        try { this.releaseBackgroundViews(); } catch {}
       }
     });
 
@@ -1842,6 +1852,54 @@ export class PlatformManager {
       }
     }
     return { releasedCount };
+  }
+
+  /**
+   * Called when the window is hidden to the system tray: pauses playback and releases all
+   * non-visible background platform renderers to free RAM while running in the background.
+   */
+  public suspendForTray(): { releasedCount: number } {
+    this.pauseAllMediaPlayback();
+    if (this.storageManager.getSettings().memorySaver === false) {
+      return { releasedCount: 0 };
+    }
+    return this.releaseBackgroundViews();
+  }
+
+  public getMemoryUsageInfo(): {
+    totalMB: number;
+    processCount: number;
+    details: Array<{ type: string; label: string; mb: number }>;
+  } {
+    const { app } = require('electron') as typeof import('electron');
+    const metrics = typeof app.getAppMetrics === 'function' ? app.getAppMetrics() : [];
+    const labelMap: Record<string, string> = {
+      Browser: '主进程',
+      GPU: 'GPU 图形加速',
+      Tab: '平台网页渲染',
+      Utility: '系统服务',
+      AudioService: '音频服务',
+    };
+    const buckets = new Map<string, { type: string; label: string; mb: number }>();
+    let totalMB = 0;
+    for (const m of metrics) {
+      const mb = Math.round((m.memory.workingSetSize || 0) / 1024);
+      totalMB += mb;
+      let key: string = m.type;
+      let label = labelMap[m.type] || m.name || m.type;
+      if (m.type === 'Utility') {
+        if (m.name === 'Network Service') { key = 'Net'; label = '网络服务'; }
+        else if (m.name === 'Audio Service') { key = 'Audio'; label = '音频服务'; }
+      } else if (m.type === 'Tab') {
+        const match = m.name && Object.entries(PLATFORM_CONFIGS).find(([id]) => (m.name || '').toLowerCase().includes(id));
+        if (match) label = `网页渲染 (${match[1].name})`;
+      }
+      const cur = buckets.get(key);
+      if (cur) cur.mb += mb;
+      else buckets.set(key, { type: key, label, mb });
+    }
+    const details = Array.from(buckets.values()).sort((a, b) => b.mb - a.mb);
+    return { totalMB, processCount: metrics.length, details };
   }
 
   /**

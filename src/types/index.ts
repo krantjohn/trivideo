@@ -93,12 +93,20 @@ export interface WindowBounds {
   isMaximized?: boolean;
 }
 
+export interface MemoryUsageInfo {
+  totalMB: number;
+  processCount: number;
+  details: Array<{ type: string; label: string; mb: number }>;
+}
+
 export interface AppSettings {
   theme: ThemeId;
   lastPlatform: PlatformId;
   sidebarCollapsed: boolean;
   hardwareAcceleration: boolean;
   clearCacheOnExit: boolean;
+  /** Aggressively hibernate idle background platform renderers to save RAM (default true) */
+  memorySaver?: boolean;
   userAgentType: 'default' | 'chrome' | 'edge';
   customUserAgent?: string;
   muteOnBackground?: boolean;
@@ -177,6 +185,7 @@ export interface ElectronAPI {
   searchAll: (query: string) => Promise<BatchSearchResult>;
   searchActive?: (query: string) => Promise<BatchSearchResult>;
   releaseBackgroundViews?: () => Promise<{ releasedCount: number }>;
+  getMemoryUsage?: () => Promise<MemoryUsageInfo | null>;
 
   // Split-Screen Layout Management
   setLayoutMode: (mode: LayoutMode) => Promise<boolean>;
