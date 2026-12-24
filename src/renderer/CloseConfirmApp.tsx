@@ -137,13 +137,22 @@ export const CloseConfirmApp: React.FC = () => {
 
       {/* Footer: checkbox + cancel */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '13px' }}>
-        <label
-          style={{ display: 'flex', alignItems: 'center', gap: '7px', cursor: 'pointer', fontSize: '11.5px', color: 'var(--text-secondary)' }}
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={remember}
+          data-id="checkbox-remember-choice"
           onClick={() => setRemember((r) => !r)}
+          style={{
+            display: 'flex', alignItems: 'center', gap: '7px', cursor: 'pointer',
+            fontSize: '11.5px', color: 'var(--text-secondary)',
+            background: 'transparent', border: 'none', padding: '3px 4px', marginLeft: '-4px',
+            borderRadius: '5px',
+          }}
         >
           <span
             style={{
-              width: '15px', height: '15px', borderRadius: '4px',
+              width: '15px', height: '15px', borderRadius: '4px', flexShrink: 0,
               border: remember ? '1px solid var(--accent-primary)' : '1px solid var(--border-normal)',
               backgroundColor: remember ? 'var(--accent-primary)' : 'var(--bg-secondary)',
               display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
@@ -151,15 +160,8 @@ export const CloseConfirmApp: React.FC = () => {
           >
             {remember && <Check size={11} color="#fff" />}
           </span>
-          <input
-            type="checkbox"
-            checked={remember}
-            onChange={(e) => setRemember(e.target.checked)}
-            onClick={(e) => e.stopPropagation()}
-            style={{ display: 'none' }}
-          />
           <span>记住我的选择，下次直接执行</span>
-        </label>
+        </button>
 
         <button
           type="button"
