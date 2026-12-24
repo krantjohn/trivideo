@@ -1,4 +1,4 @@
-import { session, Session } from 'electron';
+import { session, Session, net } from 'electron';
 import { PlatformId, PlatformSessionStatus } from '../types';
 import { PLATFORM_CONFIGS } from './platform-config';
 
@@ -49,6 +49,9 @@ export class SessionManager {
       }
     });
 
+    // Warm TLS/HTTP connections to critical CDN origins in the background (non-blocking)
+    this.warmCdnConnections(platform, ses);
+
     // Filter unwanted popups and downloads
     ses.on('will-download', (_event, item) => {
       console.log(`[${platform}] Download requested: ${item.getFilename()}`);
@@ -81,6 +84,23 @@ export class SessionManager {
       });
     } catch {
       // Ignore if session webRequest cannot attach filter in mock/test environments
+    }
+  }
+
+  private warmCdnConnections(platform: PlatformId, ses: Session): void {
+    const origins: Partial<Record<PlatformId, string[]>> = {
+      douyin: ['https://lf-douyin-pc-web.douyinstatic.com', 'https://v26-web.douyinvod.com', 'https://p3-pc-sign.douyinpic.com'],
+      bilibili: ['https://i0.hdslb.com', 'https://upos-sz-mirrorcos.bilivideo.com', 'https://s1.hdslb.com'],
+    };
+    const list = origins[platform] || [];
+    for (const origin of list) {
+      try {
+        // HEAD with small timeout triggers Chromium network pool prewarm (DNS + TCP + TLS)
+        const req = net.request({ url: origin + '/favicon.ico', method: 'HEAD', session: ses });
+        req.on('response', (res) => { res.on('data', () => {}); });
+        req.on('error', () => {});
+        req.end();
+      } catch {}
     }
   }
 

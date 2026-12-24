@@ -72,19 +72,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     return () => {
       onSessionsTabActive(false);
     };
-  }, [isOpen, activeTab, onSessionsTabActive]);
-
-  const ALL_PLATFORMS: { id: PlatformId; name: string; englishName: string; brandColor: string; icon: React.ReactNode; desc: string }[] = [
-    { id: 'bilibili', name: '哔哩哔哩', englishName: 'Bilibili', brandColor: '#00AEEC', icon: <Tv size={18} />, desc: '番剧动漫与UP主创作社区' },
-    { id: 'douyin', name: '抖音', englishName: 'Douyin', brandColor: '#FE2C55', icon: <Flame size={18} />, desc: '国民级沉浸短视频与直播' },
-    { id: 'xiaohongshu', name: '小红书', englishName: 'RED', brandColor: '#FF2442', icon: <Sparkles size={18} />, desc: '年轻人的生活方式分享平台' },
-    { id: 'youtube', name: 'YouTube', englishName: 'YouTube', brandColor: '#FF0000', icon: <Youtube size={18} />, desc: '全球高质量长视频平台' },
-    { id: 'kuaishou', name: '快手', englishName: 'Kuaishou', brandColor: '#FF7700', icon: <Video size={18} />, desc: '记录真实生活的人气短视频' },
-  ];
-
-  const enabledIds: PlatformId[] = settings.enabledPlatformIds && settings.enabledPlatformIds.length > 0
-    ? settings.enabledPlatformIds
-    : ['bilibili', 'douyin', 'xiaohongshu', 'youtube', 'kuaishou'];
+  }, [isOpen, activeTab, onSessionsTabActive]);
+
+
+
+  const ALL_PLATFORMS: { id: PlatformId; name: string; englishName: string; brandColor: string; icon: React.ReactNode; desc: string }[] = [
+
+    { id: 'bilibili', name: '哔哩哔哩', englishName: 'Bilibili', brandColor: '#00AEEC', icon: <Tv size={18} />, desc: '番剧动漫与UP主创作社区' },
+
+    { id: 'douyin', name: '抖音', englishName: 'Douyin', brandColor: '#FE2C55', icon: <Flame size={18} />, desc: '国民级沉浸短视频与直播' },
+
+    { id: 'xiaohongshu', name: '小红书', englishName: 'RED', brandColor: '#FF2442', icon: <Sparkles size={18} />, desc: '年轻人的生活方式分享平台' },
+
+    { id: 'youtube', name: 'YouTube', englishName: 'YouTube', brandColor: '#FF0000', icon: <Youtube size={18} />, desc: '全球高质量长视频平台' },
+
+    { id: 'kuaishou', name: '快手', englishName: 'Kuaishou', brandColor: '#FF7700', icon: <Video size={18} />, desc: '记录真实生活的人气短视频' },
+
+  ];
+
+
+
+  const enabledIds: PlatformId[] = settings.enabledPlatformIds && settings.enabledPlatformIds.length > 0
+
+    ? settings.enabledPlatformIds
+
+    : ['bilibili', 'douyin', 'xiaohongshu', 'youtube', 'kuaishou'];
+
   const enabledPlatformList = ALL_PLATFORMS.filter((p) => enabledIds.includes(p.id));
   const [clearedMessage, setClearedMessage] = useState<string | null>(null);
 
@@ -350,152 +363,298 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            {/* TAB: Platforms Management */}
-            {activeTab === 'platforms' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-                <div>
-                  <h4 style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '4px' }}>
-                    聚合平台启用管理
-                  </h4>
-                  <p style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.5 }}>
-                    开启或关闭平台。已关闭的平台将不会在侧边栏、顶部导航和跨平台搜索中显示，释放后台计算资源。系统至少保留一个启用的平台。
-                  </p>
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                  {ALL_PLATFORMS.map((p) => {
-                    const isEnabled = enabledIds.includes(p.id);
-                    const isOnlyOne = enabledIds.length === 1 && isEnabled;
-
-                    const handleTogglePlatform = () => {
-                      if (isEnabled) {
-                        if (isOnlyOne) {
-                          showToast('至少需要保留一个启用的平台');
-                          return;
-                        }
-                        const nextEnabled = enabledIds.filter((id) => id !== p.id);
-                        const nextLast = settings.lastPlatform === p.id ? nextEnabled[0] : settings.lastPlatform;
-                        onUpdateSettings({
-                          enabledPlatformIds: nextEnabled,
-                          lastPlatform: nextLast,
-                        });
-                        showToast(`已禁用「${p.name}」平台`);
-                      } else {
-                        const nextEnabled = [...enabledIds, p.id];
-                        onUpdateSettings({
-                          enabledPlatformIds: nextEnabled,
-                        });
-                        showToast(`已启用「${p.name}」平台`);
-                      }
-                    };
-
-                    return (
-                      <div
-                        key={p.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          padding: '12px 16px',
-                          borderRadius: 'var(--radius-lg)',
-                          backgroundColor: 'var(--bg-surface)',
-                          border: isEnabled ? `1px solid ${p.brandColor}55` : '1px solid var(--border-subtle)',
-                          opacity: isEnabled ? 1 : 0.65,
-                          transition: 'all 0.15s ease-out',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                          <div
-                            style={{
-                              width: '36px',
-                              height: '36px',
-                              borderRadius: 'var(--radius-md)',
-                              backgroundColor: `${p.brandColor}1a`,
-                              color: p.brandColor,
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              flexShrink: 0,
-                            }}
-                          >
-                            {p.icon}
-                          </div>
-                          <div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                              <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
-                                {p.name}
-                              </span>
-                              <span
-                                style={{
-                                  fontSize: '11px',
-                                  color: 'var(--text-muted)',
-                                  padding: '1px 6px',
-                                  borderRadius: 'var(--radius-full)',
-                                  backgroundColor: 'var(--bg-surface-active)',
-                                }}
-                              >
-                                {p.englishName}
-                              </span>
-                              {isOnlyOne && (
-                                <span
-                                  style={{
-                                    fontSize: '10px',
-                                    color: 'var(--accent-primary)',
-                                    padding: '1px 6px',
-                                    borderRadius: 'var(--radius-full)',
-                                    backgroundColor: 'var(--bg-surface-active)',
-                                  }}
-                                >
-                                  唯一定位平台
-                                </span>
-                              )}
-                            </div>
-                            <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '2px' }}>
-                              {p.desc}
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Switch Toggle */}
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <button
-                            type="button"
-                            disabled={isOnlyOne}
-                            onClick={handleTogglePlatform}
-                            style={{
-                              width: '46px',
-                              height: '24px',
-                              borderRadius: 'var(--radius-full)',
-                              backgroundColor: isEnabled ? p.brandColor : 'var(--bg-surface-active)',
-                              border: 'none',
-                              cursor: isOnlyOne ? 'not-allowed' : 'pointer',
-                              position: 'relative',
-                              transition: 'background-color 0.2s',
-                              padding: '2px',
-                              opacity: isOnlyOne ? 0.7 : 1,
-                            }}
-                            title={isOnlyOne ? '至少需要保留一个启用的平台' : isEnabled ? '点击禁用' : '点击启用'}
-                          >
-                            <div
-                              style={{
-                                width: '20px',
-                                height: '20px',
-                                borderRadius: 'var(--radius-full)',
-                                backgroundColor: '#ffffff',
-                                transform: isEnabled ? 'translateX(22px)' : 'translateX(0)',
-                                transition: 'transform 0.2s',
-                                boxShadow: '0 1px 3px rgba(0,0,0,0.3)',
-                              }}
-                            />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
+            {/* TAB: Platforms Management */}
+
+            {activeTab === 'platforms' && (
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+
+                <div>
+
+                  <h4 style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary)', marginBottom: '4px' }}>
+
+                    聚合平台启用管理
+
+                  </h4>
+
+                  <p style={{ fontSize: '12px', color: 'var(--text-muted)', lineHeight: 1.5 }}>
+
+                    开启或关闭平台。已关闭的平台将不会在侧边栏、顶部导航和跨平台搜索中显示，释放后台计算资源。系统至少保留一个启用的平台。
+
+                  </p>
+
+                </div>
+
+
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+
+                  {ALL_PLATFORMS.map((p) => {
+
+                    const isEnabled = enabledIds.includes(p.id);
+
+                    const isOnlyOne = enabledIds.length === 1 && isEnabled;
+
+
+
+                    const handleTogglePlatform = () => {
+
+                      if (isEnabled) {
+
+                        if (isOnlyOne) {
+
+                          showToast('至少需要保留一个启用的平台');
+
+                          return;
+
+                        }
+
+                        const nextEnabled = enabledIds.filter((id) => id !== p.id);
+
+                        const nextLast = settings.lastPlatform === p.id ? nextEnabled[0] : settings.lastPlatform;
+
+                        onUpdateSettings({
+
+                          enabledPlatformIds: nextEnabled,
+
+                          lastPlatform: nextLast,
+
+                        });
+
+                        showToast(`已禁用「${p.name}」平台`);
+
+                      } else {
+
+                        const nextEnabled = [...enabledIds, p.id];
+
+                        onUpdateSettings({
+
+                          enabledPlatformIds: nextEnabled,
+
+                        });
+
+                        showToast(`已启用「${p.name}」平台`);
+
+                      }
+
+                    };
+
+
+
+                    return (
+
+                      <div
+
+                        key={p.id}
+
+                        style={{
+
+                          display: 'flex',
+
+                          alignItems: 'center',
+
+                          justifyContent: 'space-between',
+
+                          padding: '12px 16px',
+
+                          borderRadius: 'var(--radius-lg)',
+
+                          backgroundColor: 'var(--bg-surface)',
+
+                          border: isEnabled ? `1px solid ${p.brandColor}55` : '1px solid var(--border-subtle)',
+
+                          opacity: isEnabled ? 1 : 0.65,
+
+                          transition: 'all 0.15s ease-out',
+
+                        }}
+
+                      >
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+
+                          <div
+
+                            style={{
+
+                              width: '36px',
+
+                              height: '36px',
+
+                              borderRadius: 'var(--radius-md)',
+
+                              backgroundColor: `${p.brandColor}1a`,
+
+                              color: p.brandColor,
+
+                              display: 'flex',
+
+                              alignItems: 'center',
+
+                              justifyContent: 'center',
+
+                              flexShrink: 0,
+
+                            }}
+
+                          >
+
+                            {p.icon}
+
+                          </div>
+
+                          <div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+
+                              <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+
+                                {p.name}
+
+                              </span>
+
+                              <span
+
+                                style={{
+
+                                  fontSize: '11px',
+
+                                  color: 'var(--text-muted)',
+
+                                  padding: '1px 6px',
+
+                                  borderRadius: 'var(--radius-full)',
+
+                                  backgroundColor: 'var(--bg-surface-active)',
+
+                                }}
+
+                              >
+
+                                {p.englishName}
+
+                              </span>
+
+                              {isOnlyOne && (
+
+                                <span
+
+                                  style={{
+
+                                    fontSize: '10px',
+
+                                    color: 'var(--accent-primary)',
+
+                                    padding: '1px 6px',
+
+                                    borderRadius: 'var(--radius-full)',
+
+                                    backgroundColor: 'var(--bg-surface-active)',
+
+                                  }}
+
+                                >
+
+                                  唯一定位平台
+
+                                </span>
+
+                              )}
+
+                            </div>
+
+                            <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '2px' }}>
+
+                              {p.desc}
+
+                            </div>
+
+                          </div>
+
+                        </div>
+
+
+
+                        {/* Switch Toggle */}
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+
+                          <button
+
+                            type="button"
+
+                            disabled={isOnlyOne}
+
+                            onClick={handleTogglePlatform}
+
+                            style={{
+
+                              width: '46px',
+
+                              height: '24px',
+
+                              borderRadius: 'var(--radius-full)',
+
+                              backgroundColor: isEnabled ? p.brandColor : 'var(--bg-surface-active)',
+
+                              border: 'none',
+
+                              cursor: isOnlyOne ? 'not-allowed' : 'pointer',
+
+                              position: 'relative',
+
+                              transition: 'background-color 0.2s',
+
+                              padding: '2px',
+
+                              opacity: isOnlyOne ? 0.7 : 1,
+
+                            }}
+
+                            title={isOnlyOne ? '至少需要保留一个启用的平台' : isEnabled ? '点击禁用' : '点击启用'}
+
+                          >
+
+                            <div
+
+                              style={{
+
+                                width: '20px',
+
+                                height: '20px',
+
+                                borderRadius: 'var(--radius-full)',
+
+                                backgroundColor: '#ffffff',
+
+                                transform: isEnabled ? 'translateX(22px)' : 'translateX(0)',
+
+                                transition: 'transform 0.2s',
+
+                                boxShadow: '0 1px 3px rgba(0,0,0,0.3)',
+
+                              }}
+
+                            />
+
+                          </button>
+
+                        </div>
+
+                      </div>
+
+                    );
+
+                  })}
+
+                </div>
+
+              </div>
+
+            )}
+
+
+
             {/* TAB 1: General */}
             {activeTab === 'general' && (() => {
               const THEMES: {
@@ -1112,6 +1271,116 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }}
                     >
                       {settings.rememberWindowSize !== false ? '已开启' : '已关闭'}
+                    </button>
+                  </div>
+
+                  {/* 6. Clear web cache on exit */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '12px 14px',
+                      borderRadius: 'var(--radius-md)',
+                      backgroundColor: 'var(--bg-surface)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                        退出时清理网页缓存
+                      </div>
+                      <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                        关闭软件时自动清理各平台网页缓存（不会清除登录 Cookie）
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => onUpdateSettings({ clearCacheOnExit: !settings.clearCacheOnExit })}
+                      style={{
+                        padding: '5px 14px',
+                        borderRadius: 'var(--radius-full)',
+                        backgroundColor: settings.clearCacheOnExit ? 'var(--accent-primary)' : 'var(--bg-surface-active)',
+                        color: settings.clearCacheOnExit ? '#fff' : 'var(--text-muted)',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                      }}
+                    >
+                      {settings.clearCacheOnExit ? '已开启' : '已关闭'}
+                    </button>
+                  </div>
+
+                  {/* 7. Hardware acceleration (restart to apply) */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '12px 14px',
+                      borderRadius: 'var(--radius-md)',
+                      backgroundColor: 'var(--bg-surface)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                        开启硬件加速（重启后生效）
+                      </div>
+                      <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '2px' }}>
+                        关闭可规避部分老旧显卡驱动的画面渲染异常，修改后需重启软件生效
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => onUpdateSettings({ hardwareAcceleration: settings.hardwareAcceleration === false })}
+                      style={{
+                        padding: '5px 14px',
+                        borderRadius: 'var(--radius-full)',
+                        backgroundColor: settings.hardwareAcceleration !== false ? 'var(--accent-primary)' : 'var(--bg-surface-active)',
+                        color: settings.hardwareAcceleration !== false ? '#fff' : 'var(--text-muted)',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                      }}
+                    >
+                      {settings.hardwareAcceleration !== false ? '已开启' : '已关闭'}
+                    </button>
+                  </div>
+
+                  {/* 8. Download directory */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '12px',
+                      padding: '12px 14px',
+                      borderRadius: 'var(--radius-md)',
+                      backgroundColor: 'var(--bg-surface)',
+                      border: '1px solid var(--border-subtle)',
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)' }}>
+                        媒体下载保存目录
+                      </div>
+                      <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '2px', wordBreak: 'break-all' }}>
+                        {settings.downloadDir || '默认系统「下载」目录'}
+                      </div>
+                    </div>
+                    <button
+                      onClick={async () => {
+                        const chosen = await triVideoService.chooseDownloadDirectory();
+                        if (chosen) onUpdateSettings({ downloadDir: chosen });
+                      }}
+                      style={{
+                        flexShrink: 0,
+                        padding: '5px 14px',
+                        borderRadius: 'var(--radius-full)',
+                        backgroundColor: 'var(--accent-primary)',
+                        color: '#fff',
+                        fontSize: '12px',
+                        fontWeight: 600,
+                      }}
+                    >
+                      更改目录
                     </button>
                   </div>
                 </div>

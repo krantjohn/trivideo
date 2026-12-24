@@ -9,6 +9,9 @@ import { UpdateInfo } from '../types';
 
 const GITHUB_REPO = 'krantjohn/trivideo';
 // Query release list with per_page=5 and cache-buster to prevent GitHub CDN caching delay
+// PRIVATE BUILD GUARD: local download-enabled private-dev build must NOT auto-overwrite with public releases
+const IS_PRIVATE_BUILD = process.env.TRIVIDEO_PUBLIC_RELEASE !== '1';
+
 const RELEASES_API_BASE = `https://api.github.com/repos/${GITHUB_REPO}/releases`;
 const RELEASES_PAGE_URL = `https://github.com/${GITHUB_REPO}/releases`;
 
@@ -70,6 +73,18 @@ export class AppUpdater {
    */
   public async checkForUpdates(): Promise<UpdateInfo> {
     const current = this.getCurrentVersion();
+    if (IS_PRIVATE_BUILD) {
+      return {
+        hasUpdate: false,
+        currentVersion: current,
+        latestVersion: current,
+        releaseName: `同画私有下载版 ${current}`,
+        releaseNotes: '当前为包含下载功能的本地私有版本，已禁用公开版覆盖更新以保护下载能力。',
+        releaseUrl: RELEASES_PAGE_URL,
+        downloadUrl: null,
+        publishedAt: new Date().toISOString(),
+      };
+    }
     const fallback: UpdateInfo = {
       hasUpdate: false,
       currentVersion: current,

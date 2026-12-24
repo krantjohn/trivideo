@@ -174,8 +174,11 @@ export class PlatformManager {
   private startIdleCleanupTimer(): void {
     if (this.idleCleanupTimer) return;
     this.idleCleanupTimer = setInterval(() => {
-      this.pruneIdleBackgroundViews();
-    }, 15_000);
+      // Conservative background hibernation: keep up to 4 hidden platforms warm and do not evict
+      // anything hidden for less than 30 minutes. Evicting Douyin after 15s caused full cold-reload
+      // gray/black screens on every switch back.
+      this.pruneIdleBackgroundViews(30 * 60_000, 4, 30 * 60_000);
+    }, 60_000);
     if (typeof this.idleCleanupTimer.unref === 'function') {
       this.idleCleanupTimer.unref();
     }
@@ -343,21 +346,28 @@ export class PlatformManager {
     this.mainWindow.on('blur', () => {
       const settings = this.storageManager.getSettings();
       if (settings.muteOnBackground) {
-        const activeView = this.platformViews.getRaw(this.activePlatform);
-        if (activeView) {
-          activeView.webContents.setAudioMuted(true);
+        const targets = this.getProtectedPlatforms();
+        for (const p of targets) {
+          const v = this.platformViews.getRaw(p);
+          if (v && !v.webContents.isDestroyed()) v.webContents.setAudioMuted(true);
         }
       }
     });
 
     this.mainWindow.on('focus', () => {
       if (this.viewMode === 'platform') {
-        const activeView = this.platformViews.getRaw(this.activePlatform);
-        if (activeView) {
-          activeView.webContents.setAudioMuted(false);
+        // Restore intended mute state per placement (in multi-pane non-focused panes stay muted)
+        for (const [p, v] of this.platformViews.entries()) {
+          if (v.webContents.isDestroyed()) continue;
+          const placement = this.lastViewPlacement.get(p);
+          if (placement && placement.attached) {
+            v.webContents.setAudioMuted(placement.muted);
+          }
         }
         if (this.platformViewVisible && !this.mainWindow.isMinimized()) {
           this.invalidateVisibleViews();
+          // Nudge placement once so Chromium re-activates compositor frames after regaining focus
+          setImmediate(() => this.updateViewPlacement());
         }
       }
     });
@@ -375,6 +385,26 @@ export class PlatformManager {
     };
     this.mainWindow.on('restore', resyncWindowSurface);
     this.mainWindow.on('unmaximize', resyncWindowSurface);
+    this.mainWindow.on('show', () => {
+      if (this.platformViewVisible) setImmediate(() => this.invalidateVisibleViews());
+    });
+  }
+
+  /**
+   * Open an external URL in the system browser ONLY for safe http/https schemes.
+   * Custom client schemes (bitbrowser://, snssdk1128://, douyin://, ms-windows-store:, etc.)
+   * must be ignored silently so Windows never shows "获取打开此链接的应用" prompts.
+   */
+  private safeOpenExternal(rawUrl?: string): void {
+    if (!rawUrl || typeof rawUrl !== 'string') return;
+    try {
+      const u = new URL(rawUrl);
+      if (u.protocol === 'https:' || u.protocol === 'http:') {
+        shell.openExternal(rawUrl).catch(() => {});
+      }
+    } catch {
+      // Ignore invalid URLs
+    }
   }
 
   private setupViewEvents(platform: PlatformId, view: WebContentsView): void {
@@ -399,8 +429,8 @@ export class PlatformManager {
           return { action: 'deny' };
         }
 
-        // 3. Otherwise open safely in external system browser
-        shell.openExternal(url);
+        // 3. Otherwise open safely in external system browser (http/https only)
+        this.safeOpenExternal(url);
         return { action: 'deny' };
       } catch {
         return { action: 'deny' };
@@ -424,9 +454,9 @@ export class PlatformManager {
           return;
         }
 
-        // 3. Otherwise intercept external navigation and open in system browser
+        // 3. Otherwise intercept external navigation; only open http(s) in browser, ignore custom app schemes
         event.preventDefault();
-        shell.openExternal(url);
+        this.safeOpenExternal(url);
       } catch {
         event.preventDefault();
       }
@@ -1023,6 +1053,14 @@ export class PlatformManager {
     }
     if (becameVisible) {
       this.invalidateView(view);
+      // Deferred repaint nudge: on Windows with disabled DirectComposition, the compositor may skip the first
+      // frame after a child view becomes visible again. A second invalidate 120ms later guarantees a fresh frame
+      // without detaching/re-creating the view or interrupting video decode.
+      setTimeout(() => {
+        if (view && !view.webContents.isDestroyed?.()) {
+          try { this.invalidateView(view); } catch {}
+        }
+      }, 120);
     }
 
     this.lastViewPlacement.set(platform, {
@@ -1702,7 +1740,7 @@ export class PlatformManager {
     for (const p of keepIds) {
       const view = this.platformViews.getRaw(p);
       if (!view) continue;
-      if (view.webContents.isCrashed?.()) {
+      if (view.webContents.isCrashed?.() || view.webContents.isDestroyed?.()) {
         this.releaseSingleView(p, true);
         this.ensureView(p, true);
       } else {
@@ -1710,6 +1748,8 @@ export class PlatformManager {
       }
     }
     this.updateViewPlacement();
+    // Force full redraw of main UI + child views after GPU reset
+    try { this.mainWindow.webContents.invalidate(); } catch {}
   }
 
   // Navigation commands for active platform / focused pane
@@ -1759,7 +1799,7 @@ export class PlatformManager {
   public openExternal(url?: string): void {
     const targetUrl = url || this.getNavigationState().currentUrl;
     if (targetUrl) {
-      shell.openExternal(targetUrl);
+      this.safeOpenExternal(targetUrl);
     }
   }
 

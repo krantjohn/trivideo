@@ -44,6 +44,7 @@ interface DownloadModalProps {
   activeTask: MediaDownloadTask | null;
   onStartDownload: (type: MediaDownloadType, preferredEngine?: MediaEngineType) => void;
   onOpenFolder: (targetPath?: string) => void;
+  onCancelTask?: (taskId: string) => void;
 }
 
 export const DownloadModal: React.FC<DownloadModalProps> = ({
@@ -63,6 +64,7 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
   activeTask,
   onStartDownload,
   onOpenFolder,
+  onCancelTask,
 }) => {
   const [engineChoice, setEngineChoice] = useState<'auto' | MediaEngineType>('auto');
 
@@ -569,6 +571,7 @@ export const DownloadModal: React.FC<DownloadModalProps> = ({
             <DownloadProgressBar
               task={activeTask}
               onOpenFolder={() => onOpenFolder(activeTask.outputPath)}
+              onCancel={onCancelTask ? () => onCancelTask(activeTask.taskId) : undefined}
             />
           )}
         </div>
@@ -617,6 +620,7 @@ interface DownloadProgressBarProps {
   task: MediaDownloadTask;
   onOpenFolder: () => void;
   onDismiss?: () => void;
+  onCancel?: () => void;
   compact?: boolean;
 }
 
@@ -624,10 +628,11 @@ export const DownloadProgressBar: React.FC<DownloadProgressBarProps> = ({
   task,
   onOpenFolder,
   onDismiss,
+  onCancel,
   compact = false,
 }) => {
   const isCompleted = task.status === 'completed';
-  const isError = task.status === 'error';
+  const isError = task.status === 'error' || task.status === 'cancelled';
   const isRunning = task.status === 'downloading' || task.status === 'merging' || task.status === 'pending';
 
   return (
@@ -706,6 +711,30 @@ export const DownloadProgressBar: React.FC<DownloadProgressBarProps> = ({
             >
               <FolderOpen size={12} />
               <span>一键打开所在文件夹</span>
+            </button>
+          )}
+
+          {isRunning && onCancel && (
+            <button
+              type="button"
+              data-id="btn-cancel-download"
+              onClick={onCancel}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '4px',
+                padding: '4px 10px',
+                borderRadius: 'var(--radius-full)',
+                backgroundColor: 'var(--bg-secondary)',
+                color: 'var(--status-danger)',
+                fontSize: '11px',
+                fontWeight: 600,
+                border: '1px solid var(--border-normal)',
+                cursor: 'pointer',
+              }}
+              className="hover-btn"
+            >
+              取消下载
             </button>
           )}
 

@@ -116,6 +116,7 @@ export const App: React.FC = () => {
   const [binaryStatus, setBinaryStatus] = useState<BinaryToolStatus | null>(null);
   const [isInstallingBinaries, setIsInstallingBinaries] = useState(false);
   const [downloadTask, setDownloadTask] = useState<MediaDownloadTask | null>(null);
+  const activeDownloadTaskIdRef = useRef<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [autoUpdateInfo, setAutoUpdateInfo] = useState<UpdateInfo | null>(null);
   const [isUpdatePromptOpen, setIsUpdatePromptOpen] = useState(false);
@@ -239,6 +240,10 @@ export const App: React.FC = () => {
     });
 
     const unsubDownload = triVideoService.onMediaDownloadProgress((task) => {
+      if (!task || !task.taskId) return;
+      if (activeDownloadTaskIdRef.current && task.taskId !== activeDownloadTaskIdRef.current) {
+        return; // Ignore progress from other/background tasks so the progress bar never jumps around
+      }
       setDownloadTask(task);
     });
 
@@ -742,6 +747,7 @@ export const App: React.FC = () => {
         preferredEngine,
         sniffedInfo: matchingSniff,
       });
+      activeDownloadTaskIdRef.current = finalTask.taskId;
       setDownloadTask(finalTask);
       if (finalTask.status === 'completed') {
         showToast(finalTask.statusText);
@@ -755,6 +761,10 @@ export const App: React.FC = () => {
 
   const handleOpenDownloadFolder = async (targetPath?: string) => {
     await triVideoService.openDownloadFolder(targetPath);
+  };
+
+  const handleCancelMediaDownload = async (taskId: string) => {
+    await triVideoService.cancelMediaDownload(taskId);
   };
 
   const isTaskRunning =
@@ -902,7 +912,8 @@ export const App: React.FC = () => {
             <DownloadProgressBar
               task={downloadTask}
               onOpenFolder={() => handleOpenDownloadFolder(downloadTask.outputPath)}
-              onDismiss={() => setDownloadTask(null)}
+              onCancel={() => handleCancelMediaDownload(downloadTask.taskId)}
+              onDismiss={() => { activeDownloadTaskIdRef.current = null; setDownloadTask(null); }}
               compact
             />
           </Suspense>
@@ -929,6 +940,7 @@ export const App: React.FC = () => {
             activeTask={downloadTask}
             onStartDownload={handleStartMediaDownload}
             onOpenFolder={handleOpenDownloadFolder}
+            onCancelTask={handleCancelMediaDownload}
           />
         </Suspense>
       )}

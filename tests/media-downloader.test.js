@@ -180,7 +180,7 @@ test('Engine A Helpers: Watermark-free URL normalization and high-res image extr
   // 3. Xiaohongshu watermark-free high-res image URL conversion
   const xhsImgRaw = 'https://sns-webpic-qc.xhscdn.com/20261027/notes_pre_post/1040g00831abcdef1234567890!nd_dft_wlteh_webp_3';
   const xhsImgClean = normalizeHighResImageUrl(xhsImgRaw, 'xiaohongshu');
-  assert.equal(xhsImgClean, 'https://ci.xiaohongshu.com/notes_pre_post/1040g00831abcdef1234567890?imageView2/2/w/format/png');
+  assert.equal(xhsImgClean, 'https://ci.xiaohongshu.com/notes_pre_post/1040g00831abcdef1234567890');
 
   // 4. Bilibili Dynamic / Opus @... suffix stripping
   const biliImgRaw = 'https://i0.hdslb.com/bfs/new_dyn/987654321abcdef.jpg@518w_518h_1e_1c.webp';

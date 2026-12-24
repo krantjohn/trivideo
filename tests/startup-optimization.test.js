@@ -169,7 +169,7 @@ test('Startup Optimization: PlatformManager creates and loads only the active pl
   // Trigger deferred initial load
   pm.loadInitialViews();
   assert.equal(dyView.webContents.loadedUrls.length, 1);
-  assert.equal(dyView.webContents.loadedUrls[0], 'https://www.douyin.com/');
+  assert.equal(dyView.webContents.loadedUrls[0], 'https://www.douyin.com/?recommend=1');
   assert.equal(pm.platformViews.size, 1, 'Inactive platforms must still remain unloaded');
 
   // Switching to bilibili lazily creates and loads bilibili on demand

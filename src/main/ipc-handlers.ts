@@ -243,7 +243,7 @@ export function registerIpcHandlers(
     }
     if (!mediaDownloader) {
       const { MediaDownloader: MediaDownloaderCls } = require('./media-downloader') as typeof import('./media-downloader');
-      mediaDownloader = new MediaDownloaderCls(mainWindow, platformManager, sessionManager);
+      mediaDownloader = new MediaDownloaderCls(mainWindow, platformManager, sessionManager, { storageManager });
     }
     return mediaDownloader;
   };
@@ -276,6 +276,18 @@ export function registerIpcHandlers(
 
   ipcMain.handle('media:openFolder', async (_, targetPath?: string) => {
     return getMediaDownloader().openDownloadFolder(targetPath);
+  });
+
+  ipcMain.handle('media:cancel', async (_, taskId: string) => {
+    return getMediaDownloader().cancelMediaDownload(taskId);
+  });
+
+  ipcMain.handle('media:chooseDownloadDir', async () => {
+    return getMediaDownloader().chooseDownloadDirectory();
+  });
+
+  ipcMain.handle('media:setDownloadDir', async (_, dir: string | null) => {
+    return getMediaDownloader().setDownloadDirectory(dir);
   });
 
   // Window Controls

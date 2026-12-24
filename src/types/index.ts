@@ -111,6 +111,7 @@ export interface AppSettings {
   customBgImage?: string;
   customBgBlur?: number;
   customBgOpacity?: number;
+  downloadDir?: string;
 }
 
 export interface NavigationState {
@@ -243,6 +244,9 @@ export interface ElectronAPI {
   startMediaDownload: (request: MediaDownloadRequest) => Promise<MediaDownloadTask>;
   getBinaryStatus: () => Promise<BinaryToolStatus>;
   installBinaries: () => Promise<{ success: boolean; message: string; status: BinaryToolStatus }>;
+  cancelMediaDownload: (taskId: string) => Promise<boolean>;
+  chooseDownloadDirectory: () => Promise<string | null>;
+  setDownloadDirectory: (dir: string | null) => Promise<string>;
   openDownloadFolder: (targetPath?: string) => Promise<void>;
   onMediaDownloadProgress: (callback: (task: MediaDownloadTask) => void) => () => void;
 }
@@ -287,7 +291,7 @@ export interface MediaDownloadTask {
   title: string;
   type: MediaDownloadType;
   engine: MediaEngineType;
-  status: 'pending' | 'downloading' | 'merging' | 'completed' | 'error';
+  status: 'pending' | 'downloading' | 'merging' | 'completed' | 'error' | 'cancelled';
   percent: number;
   transferredBytes: number;
   totalBytes: number;

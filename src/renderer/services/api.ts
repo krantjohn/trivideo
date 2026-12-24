@@ -573,6 +573,24 @@ export const triVideoService: ElectronAPI = {
       },
     };
   },
+  cancelMediaDownload: async (taskId: string): Promise<boolean> => {
+    if (isElectron && window.triVideoAPI.cancelMediaDownload) {
+      return window.triVideoAPI.cancelMediaDownload(taskId);
+    }
+    return true;
+  },
+  chooseDownloadDirectory: async (): Promise<string | null> => {
+    if (isElectron && window.triVideoAPI.chooseDownloadDirectory) {
+      return window.triVideoAPI.chooseDownloadDirectory();
+    }
+    return null;
+  },
+  setDownloadDirectory: async (dir: string | null): Promise<string> => {
+    if (isElectron && window.triVideoAPI.setDownloadDirectory) {
+      return window.triVideoAPI.setDownloadDirectory(dir);
+    }
+    return dir || '';
+  },
   openDownloadFolder: async (targetPath?: string): Promise<void> => {
     if (isElectron && window.triVideoAPI.openDownloadFolder) {
       return window.triVideoAPI.openDownloadFolder(targetPath);

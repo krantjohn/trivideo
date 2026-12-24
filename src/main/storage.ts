@@ -352,6 +352,9 @@ export class StorageManager {
     if (partial.customBgOpacity !== undefined) {
       nextSettings.customBgOpacity = Math.max(0, Math.min(1, Number(partial.customBgOpacity) || 0));
     }
+    if (partial.downloadDir !== undefined) {
+      nextSettings.downloadDir = typeof partial.downloadDir === 'string' ? partial.downloadDir.trim() : '';
+    }
     if (partial.windowBounds !== undefined) {
       nextSettings.windowBounds = this.sanitizeWindowBounds(partial.windowBounds);
     }

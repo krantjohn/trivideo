@@ -22,16 +22,18 @@ export function setupSecurityPolicies(): void {
       return { action: 'deny' };
     });
 
-    // Prevent navigation to unsafe protocols
-    contents.on('will-navigate', (navEvent, navigationUrl) => {
+    // Prevent navigation to unsafe protocols (both direct navigation and HTTP redirects to app schemes)
+    const blockUnsafeProtocol = (ev: { preventDefault: () => void }, navigationUrl: string, allowFile: boolean) => {
       try {
         const parsed = new URL(navigationUrl);
-        if (!['http:', 'https:', 'file:'].includes(parsed.protocol)) {
-          navEvent.preventDefault();
+        if (!['http:', 'https:'].includes(parsed.protocol) && !(allowFile && parsed.protocol === 'file:')) {
+          ev.preventDefault();
         }
       } catch {
-        navEvent.preventDefault();
+        ev.preventDefault();
       }
-    });
+    };
+    contents.on('will-navigate', (ev, url) => blockUnsafeProtocol(ev, url, true));
+    contents.on('will-redirect', (ev, url) => blockUnsafeProtocol(ev, url, false));
   });
 }

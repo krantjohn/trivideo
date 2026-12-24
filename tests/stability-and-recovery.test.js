@@ -284,9 +284,9 @@ test('UI & Main Overlay Guards: SplitView blur/Esc, DownloadModal Esc, App 0x0/f
   const dlTsx = fs.readFileSync(path.join(root, 'src/renderer/components/DownloadModal.tsx'), 'utf8');
 
   assert.ok(mainTs.includes('CalculateNativeWinOcclusion'));
-  assert.ok(mainTs.includes("'disable_direct_composition', '1'"));
+  assert.ok(mainTs.includes("'disable-direct-composition'"), 'Official hyphenated switch must be used to truly disable DirectComposition');
+  assert.ok(!mainTs.includes("'disable_direct_composition', '1'"), 'Underscore switch is ignored by Chromium DirectComposition');
   assert.ok(!mainTs.includes("'use-angle', 'gl'"), 'ANGLE OpenGL breaks Windows D3D11VideoDecoder and HEVC playback');
-  assert.ok(!mainTs.includes("'disable-direct-composition'"), 'Hyphenated flag is ignored by Chromium 130');
   assert.ok(mainTs.includes("child-process-gone"));
   assert.ok(appTsx.includes('next.width < 100 || next.height < 100'));
   assert.ok(appTsx.includes('handleChromeClickCapture'));

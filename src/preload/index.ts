@@ -164,6 +164,9 @@ const api: ElectronAPI = {
   startMediaDownload: (request: MediaDownloadRequest) => ipcRenderer.invoke('media:download', request),
   getBinaryStatus: () => ipcRenderer.invoke('media:getBinaryStatus'),
   installBinaries: () => ipcRenderer.invoke('media:installBinaries'),
+  cancelMediaDownload: (taskId: string) => ipcRenderer.invoke('media:cancel', taskId),
+  chooseDownloadDirectory: () => ipcRenderer.invoke('media:chooseDownloadDir'),
+  setDownloadDirectory: (dir: string | null) => ipcRenderer.invoke('media:setDownloadDir', dir),
   openDownloadFolder: (targetPath?: string) => ipcRenderer.invoke('media:openFolder', targetPath),
   onMediaDownloadProgress: (callback: (task: MediaDownloadTask) => void) => {
     const handler = (_: any, task: MediaDownloadTask) => callback(task);

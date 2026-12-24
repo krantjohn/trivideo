@@ -6,16 +6,16 @@
  * ============================================================================
  */
 
-import { app, BrowserWindow, shell, Session } from 'electron';
+import { app, BrowserWindow, shell, Session, dialog } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as os from 'os';
-import * as https from 'https';
-import * as http from 'http';
-import { spawn, spawnSync } from 'child_process';
+import { spawnSync } from 'child_process';
 import { PlatformManager } from './platform-manager';
 import { SessionManager } from './session-manager';
 import { PLATFORM_CONFIGS } from './platform-config';
+import { downloadFile, fetchText, isCancelledError, throwIfAborted } from './media-http';
+import { ProcessManager, cleanupStaleMediaTempFiles } from './media-process';
 import {
   PlatformId,
   MediaDownloadType,
@@ -184,7 +184,9 @@ export function normalizeHighResImageUrl(url: string, platform: PlatformId): str
       // Check if it contains notes_pre_post or spectrum or 1040g key
       const matchKey = noBang.match(/((?:notes_pre_post|spectrum)\/[0-9a-zA-Z_/-]+|[0-9a-z]{20,})/);
       if (matchKey && matchKey[1]) {
-        return `https://ci.xiaohongshu.com/${matchKey[1]}?imageView2/2/w/format/png`;
+        // Avoid forcing format/png conversion (which bloats file size & can fail CDN limits);
+        // keep original format without watermark template, downloader falls back on failure.
+        return `https://ci.xiaohongshu.com/${matchKey[1]}`;
       }
       return noBang;
     }
@@ -529,6 +531,14 @@ export class MediaDownloader {
   private lastManualTriggerAt: number = 0;
   private sniffedStreams: Map<PlatformId, SniffedStreamRecord[]> = new Map();
   private attachedSnifferPlatforms: Set<PlatformId> = new Set();
+  private storageManager?: {
+    getSettings?: () => any;
+    updateSettingsDeferred?: (p: any) => any;
+    updateSettings?: (p: any) => any;
+  };
+  private processManager: ProcessManager = new ProcessManager();
+  private activeTaskControllers: Map<string, { controller: AbortController; task: MediaDownloadTask }> = new Map();
+  private reservedOutputPaths: Set<string> = new Set();
 
   constructor(
     mainWindow: BrowserWindow,
@@ -538,16 +548,112 @@ export class MediaDownloader {
       binDir?: string;
       downloadDir?: string;
       minManualIntervalMs?: number;
+      storageManager?: MediaDownloader['storageManager'];
     }
   ) {
     this.mainWindow = mainWindow;
     this.platformManager = platformManager;
     this.sessionManager = sessionManager;
-    this.binDir = options?.binDir || path.join(process.cwd(), 'bin');
-    this.downloadDir = options?.downloadDir || path.join(process.cwd(), 'downloads');
+    this.storageManager = options?.storageManager;
+
+    const userDataDir =
+      (app && typeof app.getPath === 'function' && app.getPath('userData')) || path.join(os.homedir(), '.trivideo');
+    const sysDownloads =
+      (app && typeof app.getPath === 'function' && app.getPath('downloads')) || path.join(os.homedir(), 'Downloads');
+    const savedDownloadDir = this.storageManager?.getSettings?.()?.downloadDir;
+
+    // bin/ lives in userData (writable & persistent across installs), never process.cwd()
+    this.binDir = options?.binDir || path.join(userDataDir, 'bin');
+    this.downloadDir =
+      options?.downloadDir ||
+      (savedDownloadDir && typeof savedDownloadDir === 'string' ? savedDownloadDir : '') ||
+      sysDownloads;
     this.minManualIntervalMs = options?.minManualIntervalMs ?? 300;
 
     this.initPassiveNetworkSniffers();
+    this.cleanupStaleCookieFiles();
+    cleanupStaleMediaTempFiles(os.tmpdir(), 60 * 60 * 1000);
+  }
+
+  public getDownloadDir(): string {
+    return this.downloadDir;
+  }
+
+  public async setDownloadDirectory(dir: string | null): Promise<string> {
+    const resolved = dir && dir.trim() ? path.resolve(dir.trim()) : '';
+    const nextDir = resolved || ((app && typeof app.getPath === 'function' && app.getPath('downloads')) || this.downloadDir);
+    fs.mkdirSync(nextDir, { recursive: true });
+    this.downloadDir = nextDir;
+    try {
+      if (this.storageManager?.updateSettingsDeferred) {
+        this.storageManager.updateSettingsDeferred({ downloadDir: nextDir });
+      } else if (this.storageManager?.updateSettings) {
+        this.storageManager.updateSettings({ downloadDir: nextDir });
+      }
+    } catch {}
+    return this.downloadDir;
+  }
+
+  public async chooseDownloadDirectory(): Promise<string | null> {
+    if (!dialog || typeof dialog.showOpenDialog !== 'function') return null;
+    const res = await dialog.showOpenDialog(this.mainWindow, {
+      title: '选择下载保存目录',
+      defaultPath: this.downloadDir,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) return null;
+    return await this.setDownloadDirectory(res.filePaths[0]);
+  }
+
+  private reserveOutputPath(dir: string, baseName: string, ext: string): string {
+    let candidate = path.join(dir, `${baseName}${ext}`);
+    let n = 2;
+    while (fs.existsSync(candidate) || this.reservedOutputPaths.has(candidate.toLowerCase())) {
+      candidate = path.join(dir, `${baseName} (${n})${ext}`);
+      n++;
+      if (n > 5000) break;
+    }
+    this.reservedOutputPaths.add(candidate.toLowerCase());
+    return candidate;
+  }
+
+  private releaseReservedPaths(paths: string[]): void {
+    for (const p of paths) this.reservedOutputPaths.delete(p.toLowerCase());
+  }
+
+  public cancelMediaDownload(taskId: string): boolean {
+    const entry = this.activeTaskControllers.get(taskId);
+    if (!entry) {
+      return this.processManager.cancelTask(taskId);
+    }
+    entry.controller.abort();
+    this.processManager.cancelTask(taskId);
+    entry.task.status = 'cancelled';
+    entry.task.statusText = '已取消下载';
+    this.emitProgress(entry.task);
+    return true;
+  }
+
+  public cancelAllDownloads(): void {
+    for (const id of Array.from(this.activeTaskControllers.keys())) {
+      this.cancelMediaDownload(id);
+    }
+    this.processManager.killAll();
+  }
+
+  private cleanupStaleCookieFiles(): void {
+    try {
+      const dir = path.join(
+        (app && typeof app.getPath === 'function' && app.getPath('userData')) || os.tmpdir(),
+        'temp-cookies'
+      );
+      if (!fs.existsSync(dir)) return;
+      for (const f of fs.readdirSync(dir)) {
+        if (f.startsWith('trivideo-cookies-') && f.endsWith('.txt')) {
+          try { fs.unlinkSync(path.join(dir, f)); } catch {}
+        }
+      }
+    } catch {}
   }
 
   private initPassiveNetworkSniffers(): void {
@@ -763,7 +869,7 @@ export class MediaDownloader {
     try {
       if (!fs.existsSync(filePath)) return false;
       const stat = fs.statSync(filePath);
-      return stat.isFile() && stat.size > 0;
+      return stat.isFile() && stat.size >= 50 * 1024; // reject 0-byte / truncated stub binaries
     } catch {
       return false;
     }
@@ -827,80 +933,166 @@ export class MediaDownloader {
   /**
    * Ensure local bin/ directory exists, write instructions, and auto-download yt-dlp if missing.
    */
-  public async installBinaries(): Promise<{ success: boolean; message: string; status: BinaryToolStatus }> {
-    try {
-      if (!fs.existsSync(this.binDir)) {
-        fs.mkdirSync(this.binDir, { recursive: true });
-      }
+  private static readonly FFMPEG_WIN_URLS = [
+    'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip',
+    'https://mirror.ghproxy.com/https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip',
+    'https://ghproxy.net/https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip',
+  ];
 
+  public async installBinaries(): Promise<{ success: boolean; message: string; status: BinaryToolStatus }> {
+    const messages: string[] = [];
+    try {
+      fs.mkdirSync(this.binDir, { recursive: true });
       const readmePath = path.join(this.binDir, 'README.txt');
       if (!fs.existsSync(readmePath)) {
         fs.writeFileSync(
           readmePath,
           [
-            'TriVideo 本地媒体解析工具目录 (bin/)',
+            '同画 (TongHua) 本地媒体解析工具目录',
             '====================================',
-            '将以下第三方命令行工具放入此目录即可激活「引擎 B (yt-dlp + FFmpeg 子进程兜底合并)」：',
+            '此目录用于存放 yt-dlp 与 FFmpeg 命令行工具（自动下载或手动放入均可）。',
             '1. yt-dlp.exe  (https://github.com/yt-dlp/yt-dlp/releases)',
             '2. ffmpeg.exe  (https://github.com/BtbN/FFmpeg-Builds/releases)',
-            '',
-            '提示：此目录已被 .gitignore 忽略，仅在本地 private-dev 分支自用。',
           ].join('\r\n'),
           'utf-8'
         );
       }
 
-      const currentStatus = this.getBinaryStatus();
-      if (currentStatus.ytdlpAvailable && currentStatus.ffmpegAvailable) {
-        return {
-          success: true,
-          message: 'yt-dlp 与 ffmpeg 均已就绪',
-          status: currentStatus,
-        };
+      let current = this.getBinaryStatus();
+      if (!current.ytdlpAvailable) {
+        const exeName = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
+        const target = path.join(this.binDir, exeName);
+        const urls = [
+          'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe',
+          'https://ghproxy.net/https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe',
+          'https://mirror.ghproxy.com/https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe',
+        ];
+        const ok = await this.downloadBinaryAtomically(urls, target);
+        if (ok) {
+          if (process.platform !== 'win32') {
+            try { fs.chmodSync(target, 0o755); } catch {}
+          }
+          // Verify the downloaded binary actually runs
+          const ver = spawnSync(target, ['--version'], { timeout: 15000, windowsHide: true, encoding: 'utf-8' });
+          if (ver.status === 0 && (ver.stdout || '').trim().length > 0) {
+            messages.push('yt-dlp 安装成功');
+          } else {
+            try { fs.unlinkSync(target); } catch {}
+            messages.push('yt-dlp 校验运行失败，已清理损坏文件');
+          }
+        } else {
+          messages.push('yt-dlp 自动下载失败（网络受限），可手动放入 bin 目录');
+        }
       }
 
-      const isWin = process.platform === 'win32';
-      const ytdlpFile = isWin ? 'yt-dlp.exe' : 'yt-dlp';
-      const targetYtdlp = path.join(this.binDir, ytdlpFile);
-
-      if (!currentStatus.ytdlpAvailable) {
-        const downloadUrl = isWin
-          ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
-          : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
-
-        await this.downloadFileWithRedirects(downloadUrl, targetYtdlp, {
-          'User-Agent': DEFAULT_USER_AGENT,
-        });
-
-        if (!isWin && fs.existsSync(targetYtdlp)) {
-          fs.chmodSync(targetYtdlp, 0o755);
+      current = this.getBinaryStatus();
+      if (!current.ffmpegAvailable && process.platform === 'win32') {
+        // Download full ffmpeg release zip and extract ffmpeg.exe via Windows built-in tar.exe (Windows 10+ bsdtar supports zip)
+        const zipPath = path.join(this.binDir, `ffmpeg-dl-${Date.now()}.zip.part`);
+        let zipOk = false;
+        for (const u of MediaDownloader.FFMPEG_WIN_URLS) {
+          try {
+            await downloadFile(u, zipPath, {
+              headers: { 'User-Agent': DEFAULT_USER_AGENT },
+              expectedKind: 'binary',
+              timeoutMs: 30000,
+            });
+            // Atomic rename .part -> zip since downloadFile appends .part to target
+            zipOk = fs.existsSync(zipPath) && fs.statSync(zipPath).size > 1024 * 1024;
+            if (zipOk) break;
+          } catch {}
+        }
+        if (zipOk) {
+          const zipFinal = zipPath.slice(0, -'.part'.length);
+          try { if (fs.existsSync(zipFinal)) fs.unlinkSync(zipFinal); fs.renameSync(zipPath, zipFinal); } catch {}
+          const extractDir = path.join(this.binDir, 'ffmpeg-extract-' + Date.now());
+          fs.mkdirSync(extractDir, { recursive: true });
+          const tarExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+          const tarCmd = fs.existsSync(tarExe) ? tarExe : 'tar';
+          const res = spawnSync(tarCmd, ['-xf', zipFinal, '-C', extractDir, '--wildcards', '*/bin/ffmpeg.exe'], {
+            timeout: 120000,
+            windowsHide: true,
+            encoding: 'utf-8',
+          });
+          let found = '';
+          try {
+            for (const top of fs.readdirSync(extractDir)) {
+              const p1 = path.join(extractDir, top, 'bin', 'ffmpeg.exe');
+              if (fs.existsSync(p1)) { found = p1; break; }
+            }
+          } catch {}
+          if (found) {
+            try {
+              fs.copyFileSync(found, path.join(this.binDir, 'ffmpeg.exe'));
+              messages.push('FFmpeg 安装成功');
+            } catch (e: any) {
+              messages.push('FFmpeg 复制到 bin 目录失败: ' + (e?.message || e));
+            }
+          } else if (res.status !== 0) {
+            messages.push('FFmpeg 压缩包解压失败');
+          }
+          try { fs.rmSync(extractDir, { recursive: true, force: true }); } catch {}
+          try { fs.unlinkSync(zipFinal); } catch {}
+        } else {
+          try { fs.unlinkSync(zipPath); } catch {}
+          messages.push('FFmpeg 自动下载失败（可手动下载 ffmpeg.exe 放入 bin 目录）');
         }
       }
 
       const updatedStatus = this.getBinaryStatus();
-      if (updatedStatus.ytdlpAvailable && !updatedStatus.ffmpegAvailable) {
+      if (updatedStatus.ytdlpAvailable && updatedStatus.ffmpegAvailable) {
+        return { success: true, message: 'yt-dlp 与 FFmpeg 均已就绪', status: updatedStatus };
+      }
+      if (messages.length === 0) {
+        if (updatedStatus.ytdlpAvailable && !updatedStatus.ffmpegAvailable) {
+          return {
+            success: true,
+            message: 'yt-dlp 已就绪；FFmpeg 未安装（分离音轨合成需手动放入 ffmpeg.exe）',
+            status: updatedStatus,
+          };
+        }
         return {
-          success: true,
-          message: '已自动下载 yt-dlp 到 bin/ 目录；如需 DASH 音轨合成请将 ffmpeg.exe 放入 bin/ 目录',
+          success: false,
+          message: '组件未完全就绪，请检查网络后重试或手动放入 bin 目录',
           status: updatedStatus,
         };
       }
-
       return {
-        success: updatedStatus.ytdlpAvailable,
-        message: updatedStatus.ytdlpAvailable
-          ? '本地 bin/ 解析组件配置成功'
-          : '未能自动下载组件，请手动将 yt-dlp.exe 与 ffmpeg.exe 放入 bin/ 目录',
+        success: updatedStatus.ytdlpAvailable && updatedStatus.ffmpegAvailable,
+        message: messages.join('；'),
         status: updatedStatus,
       };
     } catch (err: any) {
-      const fallbackStatus = this.getBinaryStatus();
       return {
         success: false,
-        message: `自动下载受阻 (${err?.message || '网络超时'})，已为您创建本地 bin/ 目录，请手动放入 yt-dlp.exe / ffmpeg.exe`,
-        status: fallbackStatus,
+        message: `配置失败 (${err?.message || '未知错误'})，请手动将 yt-dlp.exe 与 ffmpeg.exe 放入 bin/ 目录`,
+        status: this.getBinaryStatus(),
       };
     }
+  }
+
+  private async downloadBinaryAtomically(urls: string[], targetPath: string): Promise<boolean> {
+    const tmp = targetPath + '.install.part';
+    for (const u of urls) {
+      try {
+        await downloadFile(u, tmp, {
+          headers: { 'User-Agent': DEFAULT_USER_AGENT },
+          expectedKind: 'binary',
+          timeoutMs: 45000,
+        });
+        const realTmp = tmp.endsWith('.part') ? tmp.slice(0, -'.part'.length) : tmp;
+        // downloadFile writes to `${dest}.xxx.part` and renames to `dest`, so tmp itself is the finished file
+        const finishedPath = fs.existsSync(tmp) ? tmp : realTmp;
+        if (fs.existsSync(finishedPath) && fs.statSync(finishedPath).size >= 50 * 1024) {
+          if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+          fs.renameSync(finishedPath, targetPath);
+          return true;
+        }
+      } catch {
+        try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+      }
+    }
+    return false;
   }
 
   /**
@@ -2452,7 +2644,6 @@ export class MediaDownloader {
 
   /**
    * Start a single-item manual media download (video / audio / high-res images).
-   * Strictly enforces single manual trigger and anti-scraping guard.
    */
   public async startMediaDownload(request: MediaDownloadRequest): Promise<MediaDownloadTask> {
     if (!request || typeof request !== 'object' || Array.isArray(request)) {
@@ -2465,22 +2656,35 @@ export class MediaDownloader {
     }
     this.lastManualTriggerAt = now;
 
+    const configuredDir = this.storageManager?.getSettings?.()?.downloadDir;
+    if (configuredDir && typeof configuredDir === 'string' && configuredDir !== this.downloadDir) {
+      this.downloadDir = configuredDir;
+    }
     if (!fs.existsSync(this.downloadDir)) {
       fs.mkdirSync(this.downloadDir, { recursive: true });
     }
 
-    const sniffed = request.sniffedInfo || (await this.sniffCurrentMedia(request.paneId));
-    const platform = request.platform || sniffed.platform;
+    let sniffed = request.sniffedInfo;
+    // Reject stale sniffedInfo from another page/pane: re-sniff live if pageUrl no longer matches the target view
+    if (sniffed) {
+      const stale =
+        (sniffed.paneId && request.paneId && sniffed.paneId !== request.paneId) ||
+        (Date.now() - (sniffed.sniffTimestamp || 0) > 5 * 60 * 1000);
+      if (stale) sniffed = undefined;
+    }
+    const freshSniffed = sniffed || (await this.sniffCurrentMedia(request.paneId));
+    const platform = request.platform || freshSniffed.platform;
     const type: MediaDownloadType = request.type || 'video';
-    const safeTitle = sanitizeFilename(`${PLATFORM_CONFIGS[platform]?.name || platform}_${sniffed.title}`);
+    const safeTitle = sanitizeFilename(`${PLATFORM_CONFIGS[platform]?.name || platform}_${freshSniffed.title}`, 72);
     const taskId = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const controller = new AbortController();
 
     const task: MediaDownloadTask = {
       taskId,
       platform,
-      title: sniffed.title,
+      title: freshSniffed.title,
       type,
-      engine: request.preferredEngine || sniffed.engineRecommended || 'engine-a',
+      engine: request.preferredEngine || freshSniffed.engineRecommended || 'engine-a',
       status: 'downloading',
       percent: 0,
       transferredBytes: 0,
@@ -2490,33 +2694,51 @@ export class MediaDownloader {
       createdAt: Date.now(),
     };
 
+    this.activeTaskControllers.set(taskId, { controller, task });
     this.emitProgress(task);
 
     try {
+      throwIfAborted(controller.signal);
       const cookieHeader = await this.getCookieHeaderForPlatform(platform);
       const headers: Record<string, string> = {
         'User-Agent': DEFAULT_USER_AGENT,
-        Referer: PLATFORM_REFERERS[platform] || sniffed.pageUrl || 'https://www.bilibili.com/',
+        Referer: PLATFORM_REFERERS[platform] || freshSniffed.pageUrl || 'https://www.bilibili.com/',
       };
-      if (cookieHeader) {
-        headers.Cookie = cookieHeader;
-      }
+      if (cookieHeader) headers.Cookie = cookieHeader;
 
       if (type === 'images') {
-        return await this.executeImagesDownload(task, sniffed, safeTitle, headers);
+        return await this.executeImagesDownload(task, freshSniffed, safeTitle, headers, controller.signal);
       }
-
       if (type === 'audio') {
-        return await this.executeAudioDownload(task, sniffed, safeTitle, headers);
+        return await this.executeAudioDownload(task, freshSniffed, safeTitle, headers, controller.signal);
       }
-
-      return await this.executeVideoDownload(task, sniffed, safeTitle, headers);
+      return await this.executeVideoDownload(task, freshSniffed, safeTitle, headers, controller.signal);
     } catch (err: any) {
-      task.status = 'error';
-      task.error = err?.message || '下载解析失败';
-      task.statusText = `下载失败: ${task.error}`;
+      if (isCancelledError(err) || controller.signal.aborted) {
+        task.status = 'cancelled';
+        task.statusText = '已取消下载';
+      } else {
+        task.status = 'error';
+        task.error = err?.message || '下载解析失败';
+        task.statusText = `下载失败: ${task.error}`;
+      }
       this.emitProgress(task);
       return task;
+    } finally {
+      this.activeTaskControllers.delete(taskId);
+    }
+  }
+
+  private isUrlRoughlySamePage(a: string, b: string): boolean {
+    try {
+      const u1 = new URL(a), u2 = new URL(b);
+      if (u1.origin !== u2.origin || u1.pathname !== u2.pathname) return false;
+      for (const k of ['modal_id', 'photoId', 'bvid', 'v', 'noteId', 'p']) {
+        if (u1.searchParams.get(k) !== u2.searchParams.get(k)) return false;
+      }
+      return true;
+    } catch {
+      return true;
     }
   }
 
@@ -2524,7 +2746,8 @@ export class MediaDownloader {
     task: MediaDownloadTask,
     sniffed: SniffedMediaInfo,
     safeTitle: string,
-    headers: Record<string, string>
+    headers: Record<string, string>,
+    signal: AbortSignal
   ): Promise<MediaDownloadTask> {
     const urls = sniffed.imageUrls && sniffed.imageUrls.length > 0
       ? sniffed.imageUrls
@@ -2538,33 +2761,66 @@ export class MediaDownloader {
 
     task.engine = 'engine-a';
     const targetFolder = urls.length > 1 ? path.join(this.downloadDir, `${safeTitle}_图集`) : this.downloadDir;
-    if (!fs.existsSync(targetFolder)) {
-      fs.mkdirSync(targetFolder, { recursive: true });
-    }
+    if (!fs.existsSync(targetFolder)) fs.mkdirSync(targetFolder, { recursive: true });
 
     const savedFiles: string[] = [];
-    for (let i = 0; i < urls.length; i++) {
-      const imgUrl = normalizeHighResImageUrl(urls[i], task.platform);
-      const ext = this.guessImageExtension(imgUrl);
-      const fileName = urls.length > 1
-        ? `${safeTitle}_${String(i + 1).padStart(2, '0')}${ext}`
-        : `${safeTitle}${ext}`;
-      const destPath = path.join(targetFolder, fileName);
+    const errors: string[] = [];
+    let completed = 0;
+    // Limited concurrency (3) with per-image graceful fallback to un-normalized URL
+    const queue = urls.map((u, idx) => ({ u, idx }));
+    const workers = Array.from({ length: Math.min(3, queue.length) }, async () => {
+      while (queue.length > 0) {
+        throwIfAborted(signal);
+        const item = queue.shift();
+        if (!item) break;
+        const { u, idx } = item;
+        const norm = normalizeHighResImageUrl(u, task.platform);
+        const candidates = norm && norm !== u ? [norm, u] : [u];
+        let lastErr: Error | null = null;
+        let savedOk = false;
+        for (const cand of candidates) {
+          try {
+            throwIfAborted(signal);
+            const ext = this.guessImageExtension(cand);
+            const fileName = urls.length > 1
+              ? `${safeTitle}_${String(idx + 1).padStart(2, '0')}${ext}`
+              : `${safeTitle}${ext}`;
+            const destPath = path.join(targetFolder, fileName);
+            const res = await downloadFile(cand, destPath, {
+              headers,
+              signal,
+              expectedKind: 'image',
+              timeoutMs: 20000,
+            });
+            savedFiles.push(res.finalPath);
+            savedOk = true;
+            break;
+          } catch (e: any) {
+            if (isCancelledError(e)) throw e;
+            lastErr = e;
+          }
+        }
+        if (!savedOk && lastErr) errors.push(`第 ${idx + 1} 张: ${lastErr.message}`);
+        completed++;
+        task.percent = Math.round((completed / urls.length) * 100);
+        task.statusText = `正在保存高清原图 (${completed}/${urls.length})...`;
+        this.emitProgress(task);
+      }
+    });
 
-      task.statusText = `正在保存高清无水印原图 (${i + 1}/${urls.length})...`;
-      task.percent = Math.round((i / urls.length) * 100);
-      this.emitProgress(task);
-
-      await this.downloadFileWithRedirects(imgUrl, destPath, headers);
-      savedFiles.push(destPath);
+    await Promise.all(workers);
+    if (savedFiles.length === 0) {
+      throw new Error(errors[0] || '图片保存失败');
     }
 
     task.status = 'completed';
     task.percent = 100;
-    task.savedFiles = savedFiles;
-    task.outputPath = savedFiles[0];
+    task.savedFiles = savedFiles.sort();
+    task.outputPath = task.savedFiles[0];
     task.outputDir = targetFolder;
-    task.statusText = `已成功保存 ${savedFiles.length} 张高清无水印原图`;
+    task.statusText = errors.length > 0
+      ? `已保存 ${savedFiles.length}/${urls.length} 张原图（${errors.length} 张失败）`
+      : `已成功保存 ${savedFiles.length} 张高清无水印原图`;
     this.emitProgress(task);
     return task;
   }
@@ -2573,49 +2829,52 @@ export class MediaDownloader {
     task: MediaDownloadTask,
     sniffed: SniffedMediaInfo,
     safeTitle: string,
-    headers: Record<string, string>
+    headers: Record<string, string>,
+    signal: AbortSignal
   ): Promise<MediaDownloadTask> {
     const binStatus = this.getBinaryStatus();
 
-    // Respect explicit Engine B selection when yt-dlp is available, with automatic rescue via Engine A stream if yt-dlp extractor fails
     if (!requestEngineAllowsA(task.engine) && binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
       try {
-        return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'audio', binStatus);
+        return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'audio', binStatus, signal);
       } catch (ytdlpErr) {
-        if (sniffed.audioUrl || (sniffed.videoUrl && !isSeparatedDashStream(sniffed.videoUrl, task.platform))) {
-          task.engine = 'engine-a';
-        } else {
+        if (isCancelledError(ytdlpErr)) throw ytdlpErr;
+        if (!sniffed.audioUrl && !(sniffed.videoUrl && !isSeparatedDashStream(sniffed.videoUrl, task.platform))) {
           throw ytdlpErr;
         }
+        task.engine = 'engine-a';
       }
     }
 
     const directAudioUrl = sniffed.audioUrl;
-    // Never use a video-only separated DASH track (.m4s or mime=video) as an audio source
     const usableVideoForAudio =
       sniffed.videoUrl && !isSeparatedDashStream(sniffed.videoUrl, task.platform) && !/\.m3u8(\?|$)/i.test(sniffed.videoUrl)
         ? sniffed.videoUrl
         : undefined;
 
-    // 1. Engine A: Direct audio stream or progressive video stream with optional ffmpeg conversion
     if ((directAudioUrl || usableVideoForAudio) && requestEngineAllowsA(task.engine)) {
       task.engine = 'engine-a';
       const sourceUrl = directAudioUrl || usableVideoForAudio!;
+      const reserved: string[] = [];
 
       try {
         if (binStatus.ffmpegAvailable && binStatus.ffmpegPath) {
-          const tempInput = path.join(os.tmpdir(), `trivideo-audio-src-${Date.now()}.tmp`);
-          const finalMp3 = path.join(this.downloadDir, `${safeTitle}.mp3`);
+          const tempInput = path.join(os.tmpdir(), `trivideo-audio-src-${task.taskId}.tmp`);
+          const finalMp3 = this.reserveOutputPath(this.downloadDir, safeTitle, '.mp3');
+          reserved.push(finalMp3);
           try {
             task.statusText = '正在下载音频源流 (引擎 A)...';
             this.emitProgress(task);
 
-            await this.downloadFileWithRedirects(sourceUrl, tempInput, headers, (transferred, total) => {
-              task.transferredBytes = transferred;
-              task.totalBytes = total;
-              task.percent = total > 0 ? Math.min(85, Math.round((transferred / total) * 85)) : 50;
-              task.statusText = `正在下载音频流 (${task.percent}%)...`;
-              this.emitProgress(task);
+            await downloadFile(sourceUrl, tempInput, {
+              headers, signal, expectedKind: 'audio', timeoutMs: 30000,
+              onProgress: (transferred, total) => {
+                task.transferredBytes = transferred;
+                task.totalBytes = total;
+                task.percent = total > 0 ? Math.min(85, Math.round((transferred / total) * 85)) : 50;
+                task.statusText = `正在下载音频流 (${task.percent}%)...`;
+                this.emitProgress(task);
+              },
             });
 
             task.status = 'merging';
@@ -2625,28 +2884,20 @@ export class MediaDownloader {
 
             try {
               await this.runSubprocess(binStatus.ffmpegPath, [
-                '-y',
-                '-i',
-                tempInput,
-                '-vn',
-                '-acodec',
-                'libmp3lame',
-                '-q:a',
-                '2',
-                finalMp3,
-              ]);
-
+                '-y', '-i', tempInput, '-vn', '-acodec', 'libmp3lame', '-q:a', '2', finalMp3,
+              ], signal, task.taskId);
               task.status = 'completed';
               task.percent = 100;
               task.outputPath = finalMp3;
               task.statusText = '纯音频提取完成 (.mp3)';
               this.emitProgress(task);
               return task;
-            } catch {
-              // Graceful fallback if ffmpeg binary is corrupted or lacks libmp3lame: preserve downloaded stream as .m4a
+            } catch (ffErr: any) {
+              if (isCancelledError(ffErr) || signal.aborted) throw ffErr;
               if (fs.existsSync(tempInput) && fs.statSync(tempInput).size > 0) {
                 const fallbackExt = sourceUrl.toLowerCase().includes('.mp3') ? '.mp3' : '.m4a';
-                const fallbackAudio = path.join(this.downloadDir, `${safeTitle}${fallbackExt}`);
+                const fallbackAudio = this.reserveOutputPath(this.downloadDir, safeTitle, fallbackExt);
+                reserved.push(fallbackAudio);
                 fs.copyFileSync(tempInput, fallbackAudio);
                 task.status = 'completed';
                 task.percent = 100;
@@ -2658,23 +2909,24 @@ export class MediaDownloader {
               throw new Error('FFmpeg 音频转换失败');
             }
           } finally {
-            if (fs.existsSync(tempInput)) {
-              try { fs.unlinkSync(tempInput); } catch {}
-            }
+            try { if (fs.existsSync(tempInput)) fs.unlinkSync(tempInput); } catch {}
           }
         } else {
-          // Direct save as .m4a when ffmpeg is not installed
           const ext = sourceUrl.toLowerCase().includes('.mp3') ? '.mp3' : '.m4a';
-          const finalAudio = path.join(this.downloadDir, `${safeTitle}${ext}`);
+          const finalAudio = this.reserveOutputPath(this.downloadDir, safeTitle, ext);
+          reserved.push(finalAudio);
           task.statusText = `正在直接提取原声流 (${ext})...`;
           this.emitProgress(task);
 
-          await this.downloadFileWithRedirects(sourceUrl, finalAudio, headers, (transferred, total) => {
-            task.transferredBytes = transferred;
-            task.totalBytes = total;
-            task.percent = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 60;
-            task.statusText = `正在保存原声音频 (${task.percent}%)...`;
-            this.emitProgress(task);
+          await downloadFile(sourceUrl, finalAudio, {
+            headers, signal, expectedKind: 'audio', timeoutMs: 30000,
+            onProgress: (transferred, total) => {
+              task.transferredBytes = transferred;
+              task.totalBytes = total;
+              task.percent = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 60;
+              task.statusText = `正在保存原声音频 (${task.percent}%)...`;
+              this.emitProgress(task);
+            },
           });
 
           task.status = 'completed';
@@ -2684,229 +2936,226 @@ export class MediaDownloader {
           this.emitProgress(task);
           return task;
         }
-      } catch (engineAErr) {
-        // Automatic fallback to Engine B (yt-dlp) if Engine A stream fails and yt-dlp is available
+      } catch (engineAErr: any) {
+        if (isCancelledError(engineAErr) || signal.aborted) throw engineAErr;
         if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
-          return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'audio', binStatus);
+          return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'audio', binStatus, signal);
         }
         throw engineAErr;
+      } finally {
+        this.releaseReservedPaths(reserved);
       }
     }
 
-    // 2. Engine B fallback: yt-dlp audio extraction
     if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
-      return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'audio', binStatus);
+      return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'audio', binStatus, signal);
     }
 
-    throw new Error('未捕获到直接音频流，且本地 bin/ 目录未检测到 yt-dlp，请先播放视频或点击配置组件');
+    throw new Error('未捕获到直接音频流，且本地 bin 目录未检测到 yt-dlp，请先播放视频或点击配置组件');
   }
 
   private async executeVideoDownload(
     task: MediaDownloadTask,
     sniffed: SniffedMediaInfo,
     safeTitle: string,
-    headers: Record<string, string>
+    headers: Record<string, string>,
+    signal: AbortSignal
   ): Promise<MediaDownloadTask> {
     const binStatus = this.getBinaryStatus();
+    const reserved: string[] = [];
 
-    // Respect explicit Engine B selection when yt-dlp is available, with automatic rescue via Engine A stream if yt-dlp extractor fails
-    if (!requestEngineAllowsA(task.engine) && binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
-      try {
-        return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', binStatus);
-      } catch (ytdlpErr) {
-        if (sniffed.videoUrl && !isSeparatedDashStream(sniffed.videoUrl, task.platform)) {
-          task.engine = 'engine-a';
-        } else {
-          throw ytdlpErr;
+    try {
+      if (!requestEngineAllowsA(task.engine) && binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
+        try {
+          return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', binStatus, signal);
+        } catch (ytdlpErr) {
+          if (isCancelledError(ytdlpErr)) throw ytdlpErr;
+          if (sniffed.videoUrl && !isSeparatedDashStream(sniffed.videoUrl, task.platform)) {
+            task.engine = 'engine-a';
+          } else {
+            throw ytdlpErr;
+          }
         }
       }
-    }
 
-    const isSeparatedDash = Boolean(
-      sniffed.videoUrl && isSeparatedDashStream(sniffed.videoUrl, task.platform)
-    );
+      const isSeparatedDash = Boolean(sniffed.videoUrl && isSeparatedDashStream(sniffed.videoUrl, task.platform));
+      const ffmpegBrokenNote: string[] = [];
 
-    // Case 1: Separated DASH video (.m4s or adaptive video-only) + audio track
-    if (isSeparatedDash && requestEngineAllowsA(task.engine)) {
-      let mergedSuccessfully = false;
-      let ffmpegFailed = false;
+      if (isSeparatedDash && requestEngineAllowsA(task.engine)) {
+        if (sniffed.videoUrl && sniffed.audioUrl && binStatus.ffmpegAvailable && binStatus.ffmpegPath) {
+          task.engine = 'engine-a';
+          const tmpVideo = path.join(os.tmpdir(), `trivideo-v-${task.taskId}.m4s`);
+          const tmpAudio = path.join(os.tmpdir(), `trivideo-a-${task.taskId}.m4s`);
+          const finalMp4 = this.reserveOutputPath(this.downloadDir, safeTitle, '.mp4');
+          reserved.push(finalMp4);
 
-      if (sniffed.videoUrl && sniffed.audioUrl && binStatus.ffmpegAvailable && binStatus.ffmpegPath) {
+          try {
+            task.statusText = '正在下载高清视频轨 (1/2)...';
+            this.emitProgress(task);
+            await downloadFile(sniffed.videoUrl, tmpVideo, {
+              headers, signal, expectedKind: 'video',
+              onProgress: (transferred, total) => {
+                task.transferredBytes = transferred;
+                task.totalBytes = total;
+                task.percent = total > 0 ? Math.round((transferred / total) * 60) : 30;
+                task.statusText = `正在下载高清视频轨 (${task.percent}%)...`;
+                this.emitProgress(task);
+              },
+            });
+
+            task.statusText = '正在下载高音质音频轨 (2/2)...';
+            this.emitProgress(task);
+            await downloadFile(sniffed.audioUrl, tmpAudio, {
+              headers, signal, expectedKind: 'audio',
+              onProgress: (transferred, total) => {
+                task.percent = total > 0 ? 60 + Math.round((transferred / total) * 28) : 75;
+                task.statusText = `正在下载高音质音频轨 (${task.percent}%)...`;
+                this.emitProgress(task);
+              },
+            });
+
+            task.status = 'merging';
+            task.percent = 92;
+            task.statusText = '正在使用本地 FFmpeg 无损合并音视频...';
+            this.emitProgress(task);
+
+            await this.runSubprocess(binStatus.ffmpegPath, [
+              '-y', '-i', tmpVideo, '-i', tmpAudio, '-c', 'copy', finalMp4,
+            ], signal, task.taskId);
+
+            task.status = 'completed';
+            task.percent = 100;
+            task.outputPath = finalMp4;
+            task.statusText = '高清无水印视频合并完成 (.mp4)';
+            this.emitProgress(task);
+            return task;
+          } catch (mergeErr: any) {
+            if (isCancelledError(mergeErr) || signal.aborted) throw mergeErr;
+            ffmpegBrokenNote.push('FFmpeg 合并失败');
+            // Clean failed merge output so downstream fallback doesn't mistake a half-written file for success
+            try { if (fs.existsSync(finalMp4)) fs.unlinkSync(finalMp4); } catch {}
+          } finally {
+            try { if (fs.existsSync(tmpVideo)) fs.unlinkSync(tmpVideo); } catch {}
+            try { if (fs.existsSync(tmpAudio)) fs.unlinkSync(tmpAudio); } catch {}
+          }
+        } else {
+          ffmpegBrokenNote.push('未检测到 FFmpeg');
+        }
+
+        // Fallback priority: Engine B page-level yt-dlp FIRST (keeps best quality with ffmpeg when present),
+        // progressive MP4 only when yt-dlp is unavailable. Never silently claim high quality if progressive is low-res.
+        if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
+          try {
+            return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', binStatus, signal);
+          } catch (ytdlpErr: any) {
+            if (isCancelledError(ytdlpErr) || signal.aborted) throw ytdlpErr;
+            ffmpegBrokenNote.push('yt-dlp 解析失败');
+          }
+        }
+
+        if (task.platform === 'bilibili') {
+          const progressiveMp4 = await this.tryFetchBilibiliProgressiveMp4(sniffed.platform, sniffed.pageUrl);
+          throwIfAborted(signal);
+          if (progressiveMp4) {
+            sniffed = { ...sniffed, videoUrl: progressiveMp4 };
+            task.statusText = '提示：当前为较低码率兼容流（安装 FFmpeg 可合并原画画质），正在下载...';
+          } else {
+            throw new Error(
+              `当前为音视频分离 DASH 流，${ffmpegBrokenNote.join('、')}，且无法获取兼容 MP4 直链。请点击「配置 bin/」安装 FFmpeg / yt-dlp。`
+            );
+          }
+        } else {
+          throw new Error(
+            `当前视频为音视频分离流，${ffmpegBrokenNote.join('、')}。请点击「配置 bin/」安装 yt-dlp / FFmpeg 后重试`
+          );
+        }
+      }
+
+      if (sniffed.videoUrl && !isSeparatedDashStream(sniffed.videoUrl, task.platform) && requestEngineAllowsA(task.engine)) {
         task.engine = 'engine-a';
-        const tmpVideo = path.join(os.tmpdir(), `trivideo-v-${Date.now()}.m4s`);
-        const tmpAudio = path.join(os.tmpdir(), `trivideo-a-${Date.now()}.m4s`);
-        const finalMp4 = path.join(this.downloadDir, `${safeTitle}.mp4`);
+        const finalMp4 = this.reserveOutputPath(this.downloadDir, safeTitle, '.mp4');
+        reserved.push(finalMp4);
+        const cleanVideoUrl = normalizeWatermarkFreeVideoUrl(sniffed.videoUrl, task.platform);
 
         try {
-          task.statusText = '正在下载无水印高清视频轨 (1/2)...';
-          this.emitProgress(task);
-          await this.downloadFileWithRedirects(sniffed.videoUrl, tmpVideo, headers, (transferred, total) => {
-            task.transferredBytes = transferred;
-            task.totalBytes = total;
-            task.percent = total > 0 ? Math.round((transferred / total) * 65) : 35;
-            task.statusText = `正在下载高清视频轨 (${task.percent}%)...`;
+          if (/\.m3u8(\?|$)/i.test(cleanVideoUrl)) {
+            await this.downloadM3u8Stream(cleanVideoUrl, finalMp4, headers, binStatus, task, signal);
+          } else {
+            task.statusText = '正在通过引擎 A 下载无水印原片...';
             this.emitProgress(task);
-          });
 
-          task.statusText = '正在下载高音质音频轨 (2/2)...';
-          this.emitProgress(task);
-          await this.downloadFileWithRedirects(sniffed.audioUrl, tmpAudio, headers, (transferred, total) => {
-            task.percent = total > 0 ? 65 + Math.round((transferred / total) * 20) : 75;
-            task.statusText = `正在下载高音质音频轨 (${task.percent}%)...`;
-            this.emitProgress(task);
-          });
+            await downloadFile(cleanVideoUrl, finalMp4, {
+              headers, signal, expectedKind: 'video', timeoutMs: 45000,
+              onProgress: (transferred, total) => {
+                task.transferredBytes = transferred;
+                task.totalBytes = total;
+                task.percent = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 50;
+                task.statusText = `正在下载无水印视频 (${task.percent}%)...`;
+                this.emitProgress(task);
+              },
+            });
+          }
 
-          task.status = 'merging';
-          task.percent = 90;
-          task.statusText = '正在使用本地 FFmpeg 静默合并音视频...';
-          this.emitProgress(task);
-
-          await this.runSubprocess(binStatus.ffmpegPath, [
-            '-y',
-            '-i',
-            tmpVideo,
-            '-i',
-            tmpAudio,
-            '-c',
-            'copy',
-            finalMp4,
-          ]);
-
-          mergedSuccessfully = true;
           task.status = 'completed';
           task.percent = 100;
           task.outputPath = finalMp4;
-          task.statusText = '高清无水印视频合并完成 (.mp4)';
+          task.statusText = '无水印视频下载完成 (.mp4)';
           this.emitProgress(task);
           return task;
-        } catch {
-          ffmpegFailed = true;
-        } finally {
-          if (fs.existsSync(tmpVideo)) {
-            try { fs.unlinkSync(tmpVideo); } catch {}
+        } catch (engineAErr: any) {
+          if (isCancelledError(engineAErr) || signal.aborted) throw engineAErr;
+          if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
+            return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', binStatus, signal);
           }
-          if (fs.existsSync(tmpAudio)) {
-            try { fs.unlinkSync(tmpAudio); } catch {}
-          }
+          throw engineAErr;
         }
       }
 
-      if (!mergedSuccessfully) {
-        // Fallback A for Bilibili: fetch progressive HTML5 MP4 stream with combined audio+video
-        if (task.platform === 'bilibili') {
-          const progressiveMp4 = await this.tryFetchBilibiliProgressiveMp4(sniffed.platform);
-          if (progressiveMp4) {
-            sniffed = { ...sniffed, videoUrl: progressiveMp4 };
-          } else if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
-            const effectiveBin = ffmpegFailed
-              ? { ...binStatus, ffmpegAvailable: false, ffmpegPath: null }
-              : binStatus;
-            return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', effectiveBin);
-          } else {
-            throw new Error('当前为 B站音视频分离 DASH 流，需配置本地 FFmpeg 或 yt-dlp 才能合成有声 MP4（请点击「配置 bin/」）');
-          }
-        } else if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
-          const effectiveBin = ffmpegFailed
-            ? { ...binStatus, ffmpegAvailable: false, ffmpegPath: null }
-            : binStatus;
-          return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', effectiveBin);
-        } else {
-          throw new Error('当前视频为音视频分离 DASH 流，请点击「配置 bin/」安装 yt-dlp / FFmpeg 后再下载');
-        }
+      if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
+        return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', binStatus, signal);
       }
+
+      throw new Error('当前页面需要通过引擎 A 播放嗅探或引擎 B (yt-dlp) 解析，请先点击视频播放或配置本地 bin/ 工具');
+    } finally {
+      this.releaseReservedPaths(reserved);
     }
-
-    // Case 2: Engine A Direct Progressive or HLS (.m3u8) Video Stream
-    if (sniffed.videoUrl && !isSeparatedDashStream(sniffed.videoUrl, task.platform) && requestEngineAllowsA(task.engine)) {
-      task.engine = 'engine-a';
-      const finalMp4 = path.join(this.downloadDir, `${safeTitle}.mp4`);
-      const cleanVideoUrl = normalizeWatermarkFreeVideoUrl(sniffed.videoUrl, task.platform);
-
-      try {
-        if (/\.m3u8(\?|$)/i.test(cleanVideoUrl)) {
-          await this.downloadM3u8Stream(cleanVideoUrl, finalMp4, headers, binStatus, task);
-        } else {
-          task.statusText = '正在通过引擎 A 下载无水印原片...';
-          this.emitProgress(task);
-
-          await this.downloadFileWithRedirects(cleanVideoUrl, finalMp4, headers, (transferred, total) => {
-            task.transferredBytes = transferred;
-            task.totalBytes = total;
-            task.percent = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 50;
-            task.statusText = `正在下载无水印视频 (${task.percent}%)...`;
-            this.emitProgress(task);
-          });
-        }
-
-        task.status = 'completed';
-        task.percent = 100;
-        task.outputPath = finalMp4;
-        task.statusText = '无水印视频下载完成 (.mp4)';
-        this.emitProgress(task);
-        return task;
-      } catch (engineAErr) {
-        if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
-          return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', binStatus);
-        }
-        throw engineAErr;
-      }
-    }
-
-    // Case 3: Engine B (Local yt-dlp + FFmpeg subprocess with WebView cookies)
-    if (binStatus.ytdlpAvailable && binStatus.ytdlpPath) {
-      return await this.executeYtdlpDownload(task, sniffed, safeTitle, 'video', binStatus);
-    }
-
-    throw new Error('当前页面需要通过引擎 A 播放嗅探或引擎 B (yt-dlp) 解析，请先点击视频播放或配置本地 bin/ 工具');
   }
 
-  /**
-   * Download and assemble an HLS (.m3u8) stream into a local video file using FFmpeg or native segment concatenation.
-   */
   private async downloadM3u8Stream(
     m3u8Url: string,
     destPath: string,
     headers: Record<string, string>,
     binStatus: BinaryToolStatus,
-    task: MediaDownloadTask
+    task: MediaDownloadTask,
+    signal: AbortSignal
   ): Promise<void> {
     if (binStatus.ffmpegAvailable && binStatus.ffmpegPath) {
       try {
         task.statusText = '正在通过 FFmpeg 抓取并合成 HLS (.m3u8) 视频流...';
         task.percent = 30;
         this.emitProgress(task);
-        const headerLines = Object.entries(headers)
-          .map(([k, v]) => `${k}: ${v}`)
-          .join('\r\n') + '\r\n';
+        const headerLines = Object.entries(headers).map(([k, v]) => `${k}: ${v}`).join('\r\n') + '\r\n';
         await this.runSubprocess(binStatus.ffmpegPath, [
-          '-y',
-          '-headers',
-          headerLines,
-          '-i',
-          m3u8Url,
-          '-c',
-          'copy',
-          destPath,
-        ]);
+          '-y', '-headers', headerLines, '-i', m3u8Url, '-c', 'copy', destPath,
+        ], signal, task.taskId);
         return;
-      } catch {
-        // Fall through to native segment downloader if ffmpeg fails
+      } catch (e: any) {
+        if (isCancelledError(e) || signal.aborted) throw e;
       }
     }
 
     task.statusText = '正在解析 HLS (.m3u8) 分片列表...';
     this.emitProgress(task);
-    let playlistText = await this.fetchTextWithRedirects(m3u8Url, headers);
+    let playlistText = await fetchText(m3u8Url, headers, signal);
     let basePlaylistUrl = m3u8Url;
 
-    // Handle master playlist (#EXT-X-STREAM-INF) by selecting the last/highest-bitrate variant
     if (playlistText.includes('#EXT-X-STREAM-INF')) {
       const lines = playlistText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       const variantUrls = lines.filter((l) => !l.startsWith('#'));
       if (variantUrls.length > 0) {
         const chosenVariant = variantUrls[variantUrls.length - 1];
         basePlaylistUrl = new URL(chosenVariant, m3u8Url).toString();
-        playlistText = await this.fetchTextWithRedirects(basePlaylistUrl, headers);
+        playlistText = await fetchText(basePlaylistUrl, headers, signal);
       }
     }
 
@@ -2920,76 +3169,51 @@ export class MediaDownloader {
       throw new Error('HLS (.m3u8) 列表未包含有效媒体分片');
     }
 
-    const tmpCombined = `${destPath}.part`;
+    const tmpCombined = `${destPath}.${task.taskId}.ts.part`;
     if (fs.existsSync(tmpCombined)) {
       try { fs.unlinkSync(tmpCombined); } catch {}
     }
+    const fd = fs.openSync(tmpCombined, 'w');
 
-    for (let i = 0; i < segmentUrls.length; i++) {
-      const segTmp = `${destPath}.seg-${i}.tmp`;
-      try {
-        await this.downloadFileWithRedirects(segmentUrls[i], segTmp, headers);
-        const buf = fs.readFileSync(segTmp);
-        fs.appendFileSync(tmpCombined, buf);
+    try {
+      for (let i = 0; i < segmentUrls.length; i++) {
+        throwIfAborted(signal);
+        const segTmp = `${destPath}.${task.taskId}.seg-${i}.tmp`;
+        try {
+          await downloadFile(segmentUrls[i], segTmp, { headers, signal, expectedKind: 'video', timeoutMs: 20000 });
+          const buf = fs.readFileSync(segTmp);
+          fs.writeSync(fd, buf);
+        } finally {
+          if (fs.existsSync(segTmp)) {
+            try { fs.unlinkSync(segTmp); } catch {}
+          }
+        }
         task.percent = Math.min(99, Math.round(((i + 1) / segmentUrls.length) * 100));
         task.statusText = `正在下载并合并 HLS 视频分片 (${i + 1}/${segmentUrls.length})...`;
         this.emitProgress(task);
-      } finally {
-        if (fs.existsSync(segTmp)) {
-          try { fs.unlinkSync(segTmp); } catch {}
-        }
       }
+    } finally {
+      try { fs.closeSync(fd); } catch {}
     }
 
-    if (fs.existsSync(destPath)) {
-      fs.unlinkSync(destPath);
+    try {
+      if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
+      fs.renameSync(tmpCombined, destPath);
+    } catch (err) {
+      try { if (fs.existsSync(tmpCombined)) fs.unlinkSync(tmpCombined); } catch {}
+      throw err;
     }
-    fs.renameSync(tmpCombined, destPath);
   }
 
-  private fetchTextWithRedirects(
-    url: string,
-    headers: Record<string, string>,
-    redirectDepth: number = 0
-  ): Promise<string> {
-    if (redirectDepth > 6) {
-      return Promise.reject(new Error('重定向次数过多'));
-    }
-    return new Promise((resolve, reject) => {
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(url);
-      } catch {
-        reject(new Error(`无效的媒体地址: ${url}`));
-        return;
-      }
-      const client = parsedUrl.protocol === 'https:' ? https : http;
-      const req = client.get(parsedUrl, { headers, timeout: 15000 }, (res) => {
-        const statusCode = res.statusCode || 0;
-        if ([301, 302, 303, 307, 308].includes(statusCode) && res.headers.location) {
-          res.resume();
-          const nextUrl = new URL(res.headers.location, parsedUrl).toString();
-          this.fetchTextWithRedirects(nextUrl, headers, redirectDepth + 1).then(resolve).catch(reject);
-          return;
-        }
-        if (statusCode < 200 || statusCode >= 300) {
-          res.resume();
-          reject(new Error(`HTTP 响应状态异常 (${statusCode})`));
-          return;
-        }
-        const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
-        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
-        res.on('error', reject);
-      });
-      req.on('timeout', () => req.destroy(new Error('连接超时')));
-      req.on('error', reject);
-    });
-  }
-
-  private async tryFetchBilibiliProgressiveMp4(platform: PlatformId): Promise<string | null> {
+  private async tryFetchBilibiliProgressiveMp4(platform: PlatformId, expectedPageUrl?: string): Promise<string | null> {
     const view = this.platformManager.getPlatformView(platform);
     if (!view || view.webContents.isDestroyed()) return null;
+    const extractBv = (u?: string) => (u || '').match(/BV[0-9a-zA-Z]{6,}/i)?.[0]?.toLowerCase() || '';
+    const expectedBv = extractBv(expectedPageUrl);
+    const liveBv = extractBv(view.webContents.getURL());
+    if (expectedBv && liveBv && expectedBv !== liveBv) {
+      return null; // Refuse to fetch progressive MP4 of a different video after SPA navigation
+    }
     try {
       const mp4Url = await view.webContents.executeJavaScript(`
         (async () => {
@@ -3040,11 +3264,11 @@ export class MediaDownloader {
     safeTitle: string,
     mode: 'video' | 'audio',
     binStatus: BinaryToolStatus,
+    signal: AbortSignal,
     retriedWithoutFfmpeg: boolean = false
   ): Promise<MediaDownloadTask> {
-    if (!binStatus.ytdlpPath) {
-      throw new Error('未检测到本地 yt-dlp 可执行文件');
-    }
+    throwIfAborted(signal);
+    if (!binStatus.ytdlpPath) throw new Error('未检测到本地 yt-dlp 可执行文件');
 
     task.engine = 'engine-b';
     task.statusText = '正在导出当前会话 Cookie 并启动引擎 B (yt-dlp)...';
@@ -3052,43 +3276,28 @@ export class MediaDownloader {
 
     const cookieFilePath = await this.exportTempCookieFile(task.platform);
     const ext = mode === 'audio' ? (binStatus.ffmpegAvailable ? 'mp3' : 'm4a') : 'mp4';
-    const outputTemplate = path.join(this.downloadDir, `${safeTitle}.%(ext)s`);
-    const expectedOutputPath = path.join(this.downloadDir, `${safeTitle}.${ext}`);
+    const outputTemplate = path.join(this.downloadDir, `${safeTitle}-${task.taskId}.%(ext)s`);
+    const expectedOutputPath = path.join(this.downloadDir, `${safeTitle}-${task.taskId}.${ext}`);
+    const finalTarget = this.reserveOutputPath(this.downloadDir, safeTitle, `.${ext}`);
 
     const args: string[] = [
-      '--no-playlist',
-      '--no-warnings',
-      '--newline',
-      '--user-agent',
-      DEFAULT_USER_AGENT,
-      '--referer',
-      PLATFORM_REFERERS[task.platform] || sniffed.pageUrl,
-      '-o',
-      outputTemplate,
+      '--no-playlist', '--no-warnings', '--newline',
+      '--user-agent', DEFAULT_USER_AGENT,
+      '--referer', PLATFORM_REFERERS[task.platform] || sniffed.pageUrl,
+      '-o', outputTemplate,
     ];
 
-    if (cookieFilePath) {
-      args.push('--cookies', cookieFilePath);
-    }
-
+    if (cookieFilePath) args.push('--cookies', cookieFilePath);
     if (binStatus.ffmpegAvailable && binStatus.ffmpegPath) {
       args.push('--ffmpeg-location', path.dirname(binStatus.ffmpegPath));
     }
 
     if (mode === 'audio') {
-      if (binStatus.ffmpegAvailable) {
-        args.push('-x', '--audio-format', 'mp3', '--audio-quality', '0');
-      } else {
-        args.push('-f', 'bestaudio[ext=m4a]/bestaudio');
-      }
+      if (binStatus.ffmpegAvailable) args.push('-x', '--audio-format', 'mp3', '--audio-quality', '0');
+      else args.push('-f', 'bestaudio[ext=m4a]/bestaudio');
     } else {
       if (binStatus.ffmpegAvailable) {
-        args.push(
-          '-f',
-          'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
-          '--merge-output-format',
-          'mp4'
-        );
+        args.push('-f', 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best', '--merge-output-format', 'mp4');
       } else {
         args.push('-f', 'best[ext=mp4]/best');
       }
@@ -3097,86 +3306,75 @@ export class MediaDownloader {
     args.push(sniffed.pageUrl);
 
     try {
-      await new Promise<void>((resolve, reject) => {
-        const proc = spawn(binStatus.ytdlpPath!, args, {
-          windowsHide: true,
-        });
-
-        let stderrBuf = '';
-
-        proc.stdout.on('data', (chunk: Buffer) => {
-          const line = chunk.toString('utf-8');
+      await this.processManager.run(binStatus.ytdlpPath, args, {
+        taskId: task.taskId,
+        signal,
+        timeoutMs: 30 * 60 * 1000,
+        onStdout: (line) => {
+          if (signal.aborted) return;
           const match = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
           if (match) {
             const pct = Math.min(99, Math.round(parseFloat(match[1])));
-            task.percent = pct;
-            task.statusText = `引擎 B (yt-dlp) 正在下载 (${pct}%)...`;
-            this.emitProgress(task);
+            if (pct !== task.percent) {
+              task.percent = pct;
+              task.statusText = `引擎 B (yt-dlp) 正在下载 (${pct}%)...`;
+              this.emitProgress(task);
+            }
           } else if (line.includes('[Merger]') || line.includes('[ExtractAudio]')) {
-            task.status = 'merging';
-            task.percent = 95;
-            task.statusText = '正在调用 FFmpeg 静默合并处理...';
-            this.emitProgress(task);
+            if (task.status !== 'merging') {
+              task.status = 'merging';
+              task.percent = 95;
+              task.statusText = '正在调用 FFmpeg 合并处理...';
+              this.emitProgress(task);
+            }
           }
-        });
-
-        proc.stderr.on('data', (chunk: Buffer) => {
-          stderrBuf += chunk.toString('utf-8');
-        });
-
-        proc.on('error', (err) => {
-          reject(err);
-        });
-
-        proc.on('close', (code) => {
-          if (code === 0) {
-            resolve();
-          } else {
-            reject(new Error(stderrBuf.trim().slice(-200) || `yt-dlp 退出码 ${code}`));
-          }
-        });
+        },
       });
 
-      let resolvedOutput = expectedOutputPath;
-      if (!fs.existsSync(resolvedOutput)) {
-        try {
-          const matchFile = fs
-            .readdirSync(this.downloadDir)
-            .find((f) => f.startsWith(`${safeTitle}.`) && !f.endsWith('.part') && !f.endsWith('.ytdl'));
-          if (matchFile) {
-            resolvedOutput = path.join(this.downloadDir, matchFile);
-          } else {
-            resolvedOutput = this.downloadDir;
-          }
-        } catch {
-          resolvedOutput = this.downloadDir;
+      throwIfAborted(signal);
+      let producedPath = expectedOutputPath;
+      if (!fs.existsSync(producedPath)) {
+        const prefix = `${safeTitle}-${task.taskId}.`;
+        const matchFile = fs
+          .readdirSync(this.downloadDir)
+          .find((f) => f.startsWith(prefix) && !f.endsWith('.part') && !f.endsWith('.ytdl') && !f.includes('.temp.'));
+        if (matchFile) producedPath = path.join(this.downloadDir, matchFile);
+      }
+
+      let finalOutput = producedPath;
+      if (fs.existsSync(producedPath)) {
+        if (producedPath !== finalTarget) {
+          if (fs.existsSync(finalTarget)) fs.unlinkSync(finalTarget);
+          fs.renameSync(producedPath, finalTarget);
         }
+        finalOutput = finalTarget;
+      } else {
+        // Fallback: never report a directory as an output file
+        throw new Error('yt-dlp 完成退出但未找到生成的媒体文件');
       }
 
       task.status = 'completed';
       task.percent = 100;
-      task.outputPath = resolvedOutput;
+      task.outputPath = finalOutput;
       task.statusText = mode === 'audio' ? '音频提取完成 (引擎 B)' : '高清无水印视频下载完成 (引擎 B)';
       this.emitProgress(task);
       return task;
-    } catch (err) {
-      // If yt-dlp failed while trying to invoke a corrupted ffmpeg binary, retry once without ffmpeg
+    } catch (err: any) {
+      if (isCancelledError(err) || signal.aborted) throw new DownloadCancelledErrorLocal();
+      // Only retry without ffmpeg when failure plausibly stems from ffmpeg invocation (not network/404)
       if (binStatus.ffmpegAvailable && !retriedWithoutFfmpeg) {
         return await this.executeYtdlpDownload(
-          task,
-          sniffed,
-          safeTitle,
-          mode,
+          task, sniffed, safeTitle, mode,
           { ...binStatus, ffmpegAvailable: false, ffmpegPath: null },
+          signal,
           true
         );
       }
       throw err;
     } finally {
+      this.releaseReservedPaths([finalTarget]);
       if (cookieFilePath && fs.existsSync(cookieFilePath)) {
-        try {
-          fs.unlinkSync(cookieFilePath);
-        } catch {}
+        try { fs.unlinkSync(cookieFilePath); } catch {}
       }
     }
   }
@@ -3185,8 +3383,16 @@ export class MediaDownloader {
     try {
       const ses = this.sessionManager.getSession(platform);
       if (!ses || !ses.cookies || typeof ses.cookies.get !== 'function') return '';
-      const cookies = await ses.cookies.get({});
-      return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+      const domainMap: Record<PlatformId, string> = {
+        douyin: '.douyin.com',
+        bilibili: '.bilibili.com',
+        xiaohongshu: '.xiaohongshu.com',
+        youtube: '.youtube.com',
+        kuaishou: '.kuaishou.com',
+      };
+      const cookies = await ses.cookies.get({ domain: domainMap[platform] });
+      const list = cookies && cookies.length > 0 ? cookies : await ses.cookies.get({});
+      return list.map((c) => `${c.name}=${c.value}`).join('; ');
     } catch {
       return '';
     }
@@ -3196,10 +3402,34 @@ export class MediaDownloader {
     try {
       const ses = this.sessionManager.getSession(platform);
       if (!ses || !ses.cookies || typeof ses.cookies.get !== 'function') return null;
-      const cookies = await ses.cookies.get({});
+      const domainMap: Record<PlatformId, string> = {
+        douyin: '.douyin.com',
+        bilibili: '.bilibili.com',
+        xiaohongshu: '.xiaohongshu.com',
+        youtube: '.youtube.com',
+        kuaishou: '.kuaishou.com',
+      };
+      // Only export cookies relevant to this platform + its media CDNs, never unrelated cookies
+      const allowedSuffixes = [
+        domainMap[platform],
+        ...(platform === 'bilibili' ? ['.bilivideo.com', '.hdslb.com'] : []),
+        ...(platform === 'douyin' ? ['.douyinvod.com', '.douyinpic.com', '.bytevcloudcdn.com', '.zjcdn.com'] : []),
+        ...(platform === 'xiaohongshu' ? ['.xhscdn.com'] : []),
+        ...(platform === 'youtube' ? ['.googlevideo.com'] : []),
+        ...(platform === 'kuaishou' ? ['.kwimgs.com', '.kwaicdn.com', '.yximgs.com'] : []),
+      ];
+      const all = await ses.cookies.get({});
+      const cookies = all.filter((c) => {
+        const d = (c.domain || '').toLowerCase();
+        return allowedSuffixes.some((s) => d === s.slice(1) || d.endsWith(s));
+      });
       if (!cookies || cookies.length === 0) return null;
+
+      const userDataDir = (app && typeof app.getPath === 'function' && app.getPath('userData')) || os.tmpdir();
+      const cookieDir = path.join(userDataDir, 'temp-cookies');
+      fs.mkdirSync(cookieDir, { recursive: true });
       const content = formatNetscapeCookieFile(cookies);
-      const tmpPath = path.join(os.tmpdir(), `trivideo-cookies-${platform}-${Date.now()}.txt`);
+      const tmpPath = path.join(cookieDir, `trivideo-cookies-${platform}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.txt`);
       fs.writeFileSync(tmpPath, content, { encoding: 'utf-8', mode: 0o600 });
       return tmpPath;
     } catch {
@@ -3210,23 +3440,12 @@ export class MediaDownloader {
   private guessImageExtension(url: string): string {
     const lower = url.toLowerCase();
     if (lower.includes('.png') || lower.includes('format/png')) return '.png';
-    if (lower.includes('.webp') && !lower.includes('format/png')) return '.webp';
+    if (lower.includes('.webp')) return '.webp';
     return '.jpg';
   }
 
-  private runSubprocess(exePath: string, args: string[]): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const proc = spawn(exePath, args, { windowsHide: true });
-      let stderr = '';
-      proc.stderr.on('data', (d: Buffer) => {
-        stderr += d.toString('utf-8');
-      });
-      proc.on('error', (err) => reject(err));
-      proc.on('close', (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(stderr.trim().slice(-200) || `Subprocess exited with code ${code}`));
-      });
-    });
+  private runSubprocess(exePath: string, args: string[], signal?: AbortSignal, taskId?: string): Promise<void> {
+    return this.processManager.run(exePath, args, { signal, taskId });
   }
 
   private downloadFileWithRedirects(
@@ -3234,103 +3453,14 @@ export class MediaDownloader {
     destPath: string,
     headers: Record<string, string>,
     onProgress?: (transferred: number, total: number) => void,
-    redirectDepth: number = 0
+    signal?: AbortSignal
   ): Promise<void> {
-    if (redirectDepth > 6) {
-      return Promise.reject(new Error('重定向次数过多'));
-    }
-
-    return new Promise((resolve, reject) => {
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(url);
-      } catch (e) {
-        reject(new Error(`无效的媒体地址: ${url}`));
-        return;
-      }
-
-      const client = parsedUrl.protocol === 'https:' ? https : http;
-      const req = client.get(
-        parsedUrl,
-        {
-          headers,
-          timeout: 30000,
-        },
-        (res) => {
-          const statusCode = res.statusCode || 0;
-          if ([301, 302, 303, 307, 308].includes(statusCode) && res.headers.location) {
-            res.resume();
-            const nextUrl = new URL(res.headers.location, parsedUrl).toString();
-            this.downloadFileWithRedirects(nextUrl, destPath, headers, onProgress, redirectDepth + 1)
-              .then(resolve)
-              .catch(reject);
-            return;
-          }
-
-          if (statusCode < 200 || statusCode >= 300) {
-            res.resume();
-            reject(new Error(`HTTP 响应状态异常 (${statusCode})`));
-            return;
-          }
-
-          const totalBytes = parseInt(String(res.headers['content-length'] || '0'), 10) || 0;
-          let transferredBytes = 0;
-
-          const dir = path.dirname(destPath);
-          if (!fs.existsSync(dir)) {
-            fs.mkdirSync(dir, { recursive: true });
-          }
-
-          const tmpPath = `${destPath}.part`;
-          const fileStream = fs.createWriteStream(tmpPath);
-
-          res.on('data', (chunk: Buffer) => {
-            transferredBytes += chunk.length;
-            if (onProgress) {
-              onProgress(transferredBytes, totalBytes);
-            }
-          });
-
-          res.pipe(fileStream);
-
-          fileStream.on('finish', () => {
-            fileStream.close(() => {
-              try {
-                if (fs.existsSync(destPath)) {
-                  fs.unlinkSync(destPath);
-                }
-                fs.renameSync(tmpPath, destPath);
-                resolve();
-              } catch (err) {
-                reject(err);
-              }
-            });
-          });
-
-          fileStream.on('error', (err) => {
-            try {
-              if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-            } catch {}
-            reject(err);
-          });
-        }
-      );
-
-      req.on('timeout', () => {
-        req.destroy(new Error('媒体流连接超时'));
-      });
-
-      req.on('error', (err) => {
-        reject(err);
-      });
-    });
+    return downloadFile(url, destPath, { headers, onProgress, signal }).then(() => undefined);
   }
 
   public async openDownloadFolder(targetPath?: string): Promise<void> {
     try {
-      if (!fs.existsSync(this.downloadDir)) {
-        fs.mkdirSync(this.downloadDir, { recursive: true });
-      }
+      if (!fs.existsSync(this.downloadDir)) fs.mkdirSync(this.downloadDir, { recursive: true });
       if (targetPath && fs.existsSync(targetPath)) {
         const stat = fs.statSync(targetPath);
         if (stat.isFile()) {
@@ -3345,6 +3475,11 @@ export class MediaDownloader {
       console.error('[MediaDownloader] Failed to open download folder:', err);
     }
   }
+}
+
+class DownloadCancelledErrorLocal extends Error {
+  public readonly code = 'DOWNLOAD_CANCELLED';
+  constructor() { super('下载已取消'); this.name = 'DownloadCancelledError'; }
 }
 
 function requestEngineAllowsA(engine: MediaEngineType): boolean {
