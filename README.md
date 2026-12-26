@@ -100,4 +100,4 @@ npm run dist:portable  # 生成 release/TriVideo-Portable-<版本>.exe（便携�
 
 ## 📄 开源许可证
 
-本项目基于 MIT 许可协议开源（声明见 `package.json` 的 `license` 字段；仓库根目录的独立 `LICENSE` 文件待补充）。
+本项目基于 MIT 许可协议开源，完整许可文本见仓库根目录的 [`LICENSE`](LICENSE) 文件（Copyright (c) 2026 krantjohn）。
