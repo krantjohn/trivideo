@@ -2,9 +2,9 @@
 
 > 一个为 Windows 10/11 深度打造的现代化多平台视频聚合、同屏对比与多屏视窗工作台客户端。原名 TriVideo，自 v1.5.0 起全面重构升级更名为 **「同画」**。
 
-[![Release](https://img.shields.io/badge/Release-v1.5.0-blue.svg)](https://github.com/krantjohn/trivideo/releases)
+[![Release](https://img.shields.io/badge/Release-v1.6.0-blue.svg)](https://github.com/krantjohn/trivideo/releases)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg?logo=windows)](https://github.com/krantjohn/trivideo)
-[![Electron](https://img.shields.io/badge/Electron-33.x-47848F.svg?logo=electron)](https://www.electronjs.org/)
+[![Electron](https://img.shields.io/badge/Electron-38.x-47848F.svg?logo=electron)](https://www.electronjs.org/)
 [![React](https://img.shields.io/badge/React-18-61DAFB.svg?logo=react)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6.svg?logo=typescript)](https://www.typescriptlang.org/)
 
@@ -18,7 +18,7 @@
 
 ---
 
-## 🌟 核心特性与亮点 (v1.5.0)
+## 🌟 核心特性与亮点
 
 ### 1. 4 大精选定制主题（含全新羊皮纸冒险）
 - **羊皮纸冒险 (RPG Adventure)**：中世纪工坊拟物风格，配备深胡桃木雕刻横梁、手撕羊皮纸搜索卷轴、3D 赤红火漆印章按钮、悬挂布幔战旗平台导航与藏宝图路线多屏节点。
@@ -49,9 +49,21 @@
 
 ---
 
+## 🖼️ 界面截图
+
+| 主界面 · 明亮主题 | 主界面 · 深色主题 |
+| :---: | :---: |
+| ![主界面](screenshots/trivideo-main.png) | ![深色主界面](screenshots/trivideo-main-dark.png) |
+
+| 浅色界面 | 收藏夹（深色） | 历史记录（深色） | 设置面板（深色） |
+| :---: | :---: | :---: | :---: |
+| ![浅色界面](screenshots/trivideo-main-light.png) | ![收藏夹](screenshots/trivideo-favorites-dark.png) | ![历史记录](screenshots/trivideo-history-dark.png) | ![设置面板](screenshots/trivideo-settings-dark.png) |
+
+---
+
 ## 🛠 技术架构
 
-- **桌面运行时**：Electron 33 (Chromium 131)
+- **桌面运行时**：Electron 38 + Node.js 20+
 - **UI 渲染引擎**：React 18 + TypeScript + Vite 6
 - **图标与资产**：Lucide React + 独家手工矢量拟物资产 (`AdventureAssets.tsx`)
 - **存储方案**：本地原子写入持久化 JSON 配置库
@@ -59,7 +71,10 @@
 
 ---
 
-## 🚀 极简编译与运行
+## 📥 下载安装与本地运行
+
+- **直接安装**：前往 [Releases](https://github.com/krantjohn/trivideo/releases) 下载 Windows 安装包（`TriVideo-Setup-*.exe`）或免安装便携版（`TriVideo-Portable-*.exe`）。
+- **环境要求（源码运行）**：Node.js 20+、npm。
 
 ```bash
 # 1. 克隆仓库
@@ -69,19 +84,20 @@ cd trivideo
 # 2. 安装依赖
 npm install
 
-# 3. 本地开发调试
+# 3. 本地开发调试（自动并行启动 Vite 与 Electron）
 npm run dev
 
-# 4. 执行自动化测试 (65项全量通过)
+# 4. 类型检查与自动化测试（node --test）
+npm run typecheck
 npm test
 
-# 5. 打包 Windows 正式安装程序与便携版
-npm run dist:nsis      # 生成 release/TongHua-Setup-1.5.0.exe
-npm run dist:portable  # 生成 release/TongHua-Portable-1.5.0.exe
+# 5. 打包 Windows 正式安装程序与便携版（输出至 release/ 目录）
+npm run dist:nsis      # 生成 release/TriVideo-Setup-<版本>.exe（NSIS 安装程序）
+npm run dist:portable  # 生成 release/TriVideo-Portable-<版本>.exe（便携版）
 ```
 
 ---
 
 ## 📄 开源许可证
 
-本项目基于 [MIT License](LICENSE) 许可协议开源。
+本项目基于 MIT 许可协议开源（声明见 `package.json` 的 `license` 字段；仓库根目录的独立 `LICENSE` 文件待补充）。
